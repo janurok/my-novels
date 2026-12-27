@@ -100,7 +100,8 @@
       req.result.onversionchange = () => req.result.close(); // lets a newer version in another tab upgrade
       resolve(req.result);
     };
-    req.onblocked = () => toast('ปิดแท็บชั้นการ์ตูนอื่นที่เปิดค้างไว้ก่อน');
+    // Stays on screen until the old tab lets go. The page then carries on and draws over it.
+    req.onblocked = () => app.replaceChildren(h('p', { class: 'empty', role: 'status' }, 'มีชั้นการ์ตูนเวอร์ชันเก่าเปิดค้างอยู่ในอีกแท็บ ปิดหรือรีเฟรชแท็บนั้น แล้วหน้านี้จะไปต่อเอง'));
     req.onerror = () => reject(req.error);
   }));
 
