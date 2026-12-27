@@ -270,7 +270,7 @@ const ICONS = {
 // Applies saved reader settings before first paint so there is no flash of the wrong theme.
 const PREPAINT = "try{var s=JSON.parse(localStorage.getItem('novel:settings')||'{}'),e=document.documentElement;if(s.theme&&s.theme!=='auto')e.dataset.theme=s.theme;['font','leading','width','indent'].forEach(function(k){if(s[k]!=null)e.dataset[k]=s[k]});if(s.size)e.style.setProperty('--read-size',s.size+'px')}catch(_){}";
 
-function layout(ctx, { title, description = '', root, body, page, urlPath = null, image = '', type = 'website' }) {
+function layout(ctx, { title, description = '', root, body, page, urlPath = null, image = '', type = 'website', head = '' }) {
   const { site, assets } = ctx;
   const url = site.url && urlPath != null ? site.url + urlPath : '';
   const img = site.url && image ? site.url + image : '';
@@ -297,7 +297,7 @@ ${meta}
 <link rel="stylesheet" href="${esc(FONTS_URL)}">
 <link rel="stylesheet" href="${root}assets/style.css?v=${assets['style.css']}">
 <script>${PREPAINT}</script>
-<script src="${root}assets/app.js?v=${assets['app.js']}" defer></script>
+<script src="${root}assets/app.js?v=${assets['app.js']}" defer></script>${head && `\n${head}`}
 </head>
 <body data-page="${page}" data-root="${root}">
 <a class="skip-link" href="#main">ข้ามไปที่เนื้อหา</a>
@@ -318,10 +318,12 @@ const footer = ctx => `<footer class="site-footer"><p>© ${ctx.year}${ctx.site.a
 
 const scrim = '<div class="scrim" data-scrim hidden></div>';
 
+const segment = (attr, key, options) => `<div class="seg">${options
+  .map(([value, label, attrs = '']) => `<button type="button" ${attr}="${key}" data-value="${value}" aria-pressed="false"${attrs}>${label}</button>`)
+  .join('')}</div>`;
+
 function settingsSheet(full) {
-  const seg = (key, options, extraClass = '') => `<div class="seg${extraClass}">${options
-    .map(([value, label, attrs = '']) => `<button type="button" data-set="${key}" data-value="${value}" aria-pressed="false"${attrs}>${label}</button>`)
-    .join('')}</div>`;
+  const seg = (key, options) => segment('data-set', key, options);
   const row = (label, control) => `<div class="setting"><span class="setting-label">${label}</span>${control}</div>`;
   const rows = [
     row('ธีม', seg('theme', [
@@ -531,6 +533,87 @@ ${scrim}`;
   return layout(ctx, { title: `${c.title} · ${n.title}`, description: c.excerpt, root, body, page: 'chapter', urlPath: url, image: coverPath, type: 'article' });
 }
 
+// The comic shelf is an app: this is only its shell, theme/comics.js draws every screen.
+function comicsPage(ctx) {
+  const { assets } = ctx;
+  const row = (key, label, options) => `<div class="setting" data-row="${key}"><span class="setting-label">${label}</span>${segment('data-opt', key, options)}</div>`;
+  const body = `<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#/">ชั้นการ์ตูน</a>
+    <button class="icon-btn" type="button" data-open="settings" aria-label="เปลี่ยนธีม">${ICONS.theme}</button>
+  </div>
+</header>
+<main id="main"><div id="app"><noscript><p class="empty">หน้านี้ต้องเปิดใช้ JavaScript</p></noscript></div></main>
+${scrim}
+${settingsSheet(false)}
+<section class="sheet" data-sheet="comic" role="dialog" aria-modal="true" aria-labelledby="comic-title" hidden>
+  <div class="sheet-head"><h2 id="comic-title">ตั้งค่าการอ่าน</h2><button class="icon-btn" type="button" data-close aria-label="ปิด">${ICONS.close}</button></div>
+  ${row('view', 'แสดงผล', [['pages', 'เฉพาะรูป'], ['original', 'ต้นฉบับ']])}
+  ${row('layout', 'การเปิด', [['strip', 'เลื่อนลง'], ['page', 'ทีละหน้า']])}
+  ${row('dir', 'อ่านจาก', [['ltr', 'ซ้ายไปขวา'], ['rtl', 'ขวาไปซ้าย']])}
+  ${row('width', 'ความกว้าง', [['narrow', 'แคบ'], ['normal', 'กลาง'], ['wide', 'กว้าง']])}
+  ${row('gap', 'ช่องไฟ', [['none', 'ติดกัน'], ['wide', 'เว้นช่อง']])}
+  <p class="meta" data-note hidden>ไฟล์นี้ไม่มีรูปหน้าการ์ตูนให้แยกออกมา จึงแสดงตามต้นฉบับ</p>
+</section>`;
+  const head = `<meta name="robots" content="noindex">
+<link rel="stylesheet" href="../assets/comics.css?v=${assets['comics.css']}">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="../assets/comics-180.png">
+<script src="../assets/comics.js?v=${assets['comics.js']}" defer></script>`;
+  return layout(ctx, { title: 'ชั้นการ์ตูน', root: '../', body, page: 'comics', head });
+}
+
+const comicsManifest = () => JSON.stringify({
+  name: 'ชั้นการ์ตูน',
+  start_url: './',
+  scope: './',
+  display: 'standalone',
+  lang: 'th',
+  background_color: '#fbf8f3',
+  theme_color: '#fbf8f3',
+  icons: [180, 512].map(size => ({ src: `../assets/comics-${size}.png`, sizes: `${size}x${size}`, type: 'image/png', purpose: 'any' })),
+}, null, 2);
+
+// Keeps the shelf usable offline. The cache name changes with the page, so a deploy replaces the old copy.
+// Pages are fetched from the network first; assets carry their hash in the URL and are served from the cache.
+function comicsWorker(ctx, page) {
+  const asset = name => `../assets/${name}?v=${ctx.assets[name]}`;
+  const shell = ['./', 'manifest.webmanifest', '../assets/favicon.svg', ...['style.css', 'app.js', 'comics.css', 'comics.js'].map(asset)];
+  return `const PREFIX = 'comic-shelf-';
+const CACHE = PREFIX + '${createHash('sha1').update(page).digest('hex').slice(0, 8)}';
+const SHELL = ${JSON.stringify(shell)};
+const FONTS = ['https://fonts.googleapis.com', 'https://fonts.gstatic.com'];
+
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener('activate', event => {
+  event.waitUntil(caches.keys()
+    .then(keys => Promise.all(keys.filter(key => key.startsWith(PREFIX) && key !== CACHE).map(key => caches.delete(key))))
+    .then(() => self.clients.claim()));
+});
+
+self.addEventListener('fetch', event => {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+  if (request.mode === 'navigate') {
+    event.respondWith(fetch(request).catch(() => caches.match('./')));
+    return;
+  }
+  const { origin } = new URL(request.url);
+  if (origin !== self.location.origin && !FONTS.includes(origin)) return;
+  event.respondWith(caches.match(request).then(hit => hit || fetch(request).then(response => {
+    if (response.ok || response.type === 'opaque') {
+      const copy = response.clone();
+      event.waitUntil(caches.open(CACHE).then(cache => cache.put(request, copy)));
+    }
+    return response;
+  })));
+});
+`;
+}
+
 function notFoundPage(ctx) {
   const { site } = ctx;
   // Without a configured url, guess the GitHub Pages project root (/<repo>/) so "home" works.
@@ -598,6 +681,10 @@ async function build() {
   const ctx = { site, assets, year: new Date().getFullYear() };
   await write('index.html', homePage(ctx, novels));
   await write('404.html', notFoundPage(ctx));
+  const comics = comicsPage(ctx);
+  await write(path.join('comics', 'index.html'), comics);
+  await write(path.join('comics', 'manifest.webmanifest'), comicsManifest());
+  await write(path.join('comics', 'sw.js'), comicsWorker(ctx, comics));
   for (const n of novels) {
     const base = path.join('n', n.slug);
     await write(path.join(base, 'index.html'), novelPage(ctx, n));
@@ -617,6 +704,7 @@ const TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.webmanifest': 'application/manifest+json',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',

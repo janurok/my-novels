@@ -1,0 +1,130 @@
+/* Comic shelf. Loaded after style.css and uses the same tokens, so every theme works here too. */
+
+/* ---------- library ---------- */
+
+.chero { padding: clamp(36px, 7vw, 72px) 0 clamp(32px, 5vw, 52px); text-align: center; }
+.chero .actions { justify-content: center; margin: 26px 0 14px; }
+body.is-dragging::after {
+  content: "วางไฟล์ตรงนี้ได้เลย";
+  position: fixed; inset: 12px; z-index: 80; pointer-events: none;
+  display: grid; place-items: center;
+  border: 2px dashed var(--accent); border-radius: 20px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  color: var(--accent); font-family: var(--font-display); font-size: 1.5rem; font-weight: 600;
+}
+
+.comic-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 30px 22px; padding: 28px 0; }
+.comic-card { display: grid; align-content: start; gap: 4px; min-width: 0; }
+.comic-card:hover .book { transform: translateY(-3px); }
+.comic-card-title {
+  margin-top: 12px; font-family: var(--font-display); font-weight: 600; line-height: 1.5; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+
+.library-tools { max-width: 40em; margin: 28px auto 0; padding-bottom: 56px; color: var(--muted); font-size: 0.9rem; text-align: center; }
+.library-tools p { margin: 0 0 6px; text-wrap: pretty; }
+.library-tools .tool-row { justify-content: center; }
+.tool-row { display: flex; flex-wrap: wrap; gap: 4px 22px; padding: 8px 0; }
+.text-btn.is-danger { color: #b3382c; }
+:root[data-theme="dark"] .text-btn.is-danger { color: #f0958a; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme]) .text-btn.is-danger { color: #f0958a; } }
+
+/* ---------- series ---------- */
+
+.series-head { display: grid; grid-template-columns: minmax(96px, 168px) minmax(0, 1fr); gap: clamp(18px, 4vw, 36px); align-items: center; padding: clamp(24px, 5vw, 48px) 0; }
+.series-head h1 { margin: 0 0 6px; font-family: var(--font-display); font-weight: 600; font-size: clamp(1.45rem, 4.5vw, 2.2rem); line-height: 1.4; overflow-wrap: anywhere; }
+
+.ep-list { margin: 0; padding: 0; list-style: none; }
+.ep-list li { display: flex; align-items: center; gap: 16px; border-bottom: 1px solid var(--line); }
+.ep-list a { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 54px; padding: 10px 0; transition: color 0.2s; }
+.ep-list a:hover { color: var(--accent); }
+.ep-title { min-width: 0; overflow-wrap: anywhere; }
+.ep-state { flex: none; color: var(--accent); font-size: 0.82rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ep-state.is-done { color: var(--ok); }
+.ep-tools { flex: none; display: flex; gap: 14px; }
+.ep-list + .actions { padding-bottom: 64px; }
+
+/* ---------- add dialog ---------- */
+
+.cdialog {
+  width: min(100% - 32px, 560px); max-height: min(88vh, 760px); padding: 24px;
+  border: 0; border-radius: 20px; background: var(--surface); color: var(--text); box-shadow: var(--shadow);
+}
+.cdialog::backdrop { background: var(--scrim); }
+.cdialog h2 { margin: 0 0 14px; font-family: var(--font-display); font-weight: 600; font-size: 1.3rem; }
+.cdialog input {
+  width: 100%; min-height: 44px; padding: 8px 14px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); font: inherit;
+}
+.cdialog input:focus-visible { outline-offset: 0; }
+.field { display: grid; gap: 6px; margin-bottom: 8px; font-size: 0.9rem; font-weight: 600; }
+.field input { font-size: 1.05rem; }
+.draft-list { display: grid; gap: 14px; margin: 18px 0 0; padding: 0; list-style: none; }
+.draft-list li { display: grid; gap: 4px; }
+.draft-list .meta, .draft-list .warn { padding-inline: 14px; font-size: 0.85rem; }
+.warn { color: var(--accent); }
+.cdialog .actions { position: sticky; bottom: -24px; margin: 18px -24px -24px; padding: 14px 24px 20px; background: var(--surface); }
+.btn:disabled, .icon-btn:disabled { opacity: 0.35; cursor: default; }
+.toast.is-plain { padding: 12px 18px; }
+
+/* ---------- reader ---------- */
+
+html:has(body.is-reading) { scrollbar-gutter: auto; }
+body.is-reading { overflow: hidden; }
+body.is-reading > .scrim { background: transparent; } /* keep the comic visible while adjusting it */
+body.is-reading > .topbar, body.is-reading > .site-footer { display: none; }
+
+.creader { position: fixed; inset: 0; z-index: 25; background: var(--bg); }
+.cbar {
+  position: absolute; inset: 0 0 auto; z-index: 2;
+  display: flex; align-items: center; gap: 2px;
+  height: calc(56px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 8px 0;
+  background: var(--bg); border-bottom: 1px solid var(--line);
+  transition: transform 0.25s ease, visibility 0.25s;
+}
+.cbar.is-hidden { transform: translateY(-100%); visibility: hidden; }
+.cbar-title { flex: 1; min-width: 0; display: grid; padding-inline: 6px; line-height: 1.35; }
+.cbar-title > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cbar-title strong { font-size: 0.95rem; font-weight: 600; }
+.cbar-title span { color: var(--muted); font-size: 0.78rem; }
+.cbar-count { padding-inline: 6px; color: var(--muted); font-size: 0.82rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cbar-meter { position: absolute; inset: auto 0 -1px; height: 2px; overflow: hidden; }
+.cbar-meter i { display: block; height: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; }
+
+.stage { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; outline: none; }
+.stage-end { display: grid; justify-items: center; align-content: center; gap: 14px; min-height: 46vh; padding: 32px 16px calc(32px + env(safe-area-inset-bottom)); text-align: center; }
+.stage-end p { margin: 0; color: var(--muted); }
+.stage-end .btn { height: auto; padding-block: 12px; }
+
+/* one long strip */
+.is-paged[data-layout="strip"] .stage { padding-top: calc(56px + env(safe-area-inset-top)); overflow-anchor: none; }
+[data-layout="strip"] .page { width: min(100%, var(--strip, 800px)); margin-inline: auto; }
+[data-layout="strip"] .page img { width: 100%; }
+[data-width="narrow"] { --strip: 560px; }
+[data-width="wide"] { --strip: 1200px; }
+[data-layout="strip"][data-gap="wide"] .page + .page { margin-top: 20px; }
+
+/* one page at a time: a snapping row, so swiping and right-to-left order come from the browser */
+.is-paged[data-layout="page"] .stage { display: flex; overflow: auto hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.is-paged[data-layout="page"] .stage > * { flex: 0 0 100%; height: 100%; min-height: 0; scroll-snap-align: start; scroll-snap-stop: always; }
+.is-paged[data-layout="page"] .page { display: grid; place-items: center; }
+.cbar:not(.is-hidden) + .stage > .page { padding-top: var(--page-top, 0); }
+.is-paged[data-layout="page"] { --page-top: calc(56px + env(safe-area-inset-top)); }
+.is-paged[data-layout="page"] .page img { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+
+/* the file as it was made */
+.is-original .stage { top: calc(56px + env(safe-area-inset-top)); overflow: hidden; }
+.is-original.is-immersive .cbar { display: none; }
+.is-original.is-immersive .stage { top: 0; }
+.origin-frame { display: block; width: 100%; height: 100%; border: 0; background: #fff; color-scheme: light; }
+.exit-immersive { display: none; }
+.is-immersive .exit-immersive {
+  position: absolute; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 3; display: inline-grid;
+  background: var(--text); color: var(--bg); opacity: 0.4;
+}
+.is-immersive .exit-immersive:is(:hover, :focus-visible) { opacity: 1; background: var(--text); color: var(--bg); }
+
+@media (max-width: 480px) {
+  .cbar .icon-btn { width: 38px; }
+  .cbar-title span { display: none; }
+}
