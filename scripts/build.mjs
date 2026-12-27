@@ -174,6 +174,7 @@ async function readSite() {
     tagline: data.tagline || '',
     description: data.description || data.tagline || '',
     url: data.url ? data.url.replace(/\/*$/, '/') : '',
+    comicsClientId: /^[\w-]+\.apps\.googleusercontent\.com$/.test(data.comics_client_id) ? data.comics_client_id : '',
     introHtml: body.trim() ? markdown(body.trim()) : '',
   };
 }
@@ -535,7 +536,7 @@ ${scrim}`;
 
 // The comic shelf is an app: this is only its shell, theme/comics.js draws every screen.
 function comicsPage(ctx) {
-  const { assets } = ctx;
+  const { assets, site } = ctx;
   const row = (key, label, options) => `<div class="setting" data-row="${key}"><span class="setting-label">${label}</span>${segment('data-opt', key, options)}</div>`;
   const body = `<header class="topbar">
   <div class="topbar-inner">
@@ -543,7 +544,7 @@ function comicsPage(ctx) {
     <button class="icon-btn" type="button" data-open="settings" aria-label="เปลี่ยนธีม">${ICONS.theme}</button>
   </div>
 </header>
-<main id="main"><div id="app"><noscript><p class="empty">หน้านี้ต้องเปิดใช้ JavaScript</p></noscript></div></main>
+<main id="main" data-client-id="${esc(site.comicsClientId)}"><div id="app"><noscript><p class="empty">หน้านี้ต้องเปิดใช้ JavaScript</p></noscript></div></main>
 ${scrim}
 ${settingsSheet(false)}
 <section class="sheet" data-sheet="comic" role="dialog" aria-modal="true" aria-labelledby="comic-title" hidden>
@@ -559,6 +560,7 @@ ${settingsSheet(false)}
 <link rel="stylesheet" href="../assets/comics.css?v=${assets['comics.css']}">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="../assets/comics-180.png">
+<script src="../assets/comics-sync.js?v=${assets['comics-sync.js']}" defer></script>
 <script src="../assets/comics.js?v=${assets['comics.js']}" defer></script>`;
   return layout(ctx, { title: 'ชั้นการ์ตูน', root: '../', body, page: 'comics', head });
 }
@@ -578,7 +580,7 @@ const comicsManifest = () => JSON.stringify({
 // Pages are fetched from the network first; assets carry their hash in the URL and are served from the cache.
 function comicsWorker(ctx, page) {
   const asset = name => `../assets/${name}?v=${ctx.assets[name]}`;
-  const shell = ['./', 'manifest.webmanifest', '../assets/favicon.svg', ...['style.css', 'app.js', 'comics.css', 'comics.js'].map(asset)];
+  const shell = ['./', 'manifest.webmanifest', '../assets/favicon.svg', ...['style.css', 'app.js', 'comics.css', 'comics-sync.js', 'comics.js'].map(asset)];
   return `const PREFIX = 'comic-shelf-';
 const CACHE = PREFIX + '${createHash('sha1').update(page).digest('hex').slice(0, 8)}';
 const SHELL = ${JSON.stringify(shell)};
