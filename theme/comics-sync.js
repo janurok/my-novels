@@ -13,7 +13,7 @@
 // wins), writes the result back, then uploads what Drive lacks. Episodes are downloaded when they are first opened.
 'use strict';
 
-window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, onChange, canLeave }) => {
+window.createComicSync = ({ clientId, folderName, run, saveBlobs, toBlob, pack, unpack, onStatus, onChange, canLeave }) => {
   const SCOPE = 'https://www.googleapis.com/auth/drive.file';
   const API = 'https://www.googleapis.com/';
   const KEYS = { account: 'comics:account', token: 'comics:token', login: 'comics:login', noSilent: 'comics:no-silent' };
@@ -329,10 +329,10 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
       if (!item.coverAt) continue;
       const there = remote.get(`cover:${item.id}`);
       if (item.coverHas === item.coverAt) {
-        if (item.cover && !(there?.at >= item.coverAt)) await put('cover', item.id, item.coverAt, `${safeName(item.title)}.jpg`, item.cover);
+        if (item.cover && !(there?.at >= item.coverAt)) await put('cover', item.id, item.coverAt, `${safeName(item.title)}.jpg`, toBlob(item.cover));
       } else if (there?.at >= item.coverAt) {
         const cover = await (await content(there.fileId)).blob();
-        await patch('series', item.id, now => ({ ...now, cover, coverHas: item.coverAt }));
+        await saveBlobs(fields => patch('series', item.id, now => ({ ...now, ...fields })), { cover, coverHas: item.coverAt });
         covers++;
       }
     }
@@ -411,9 +411,9 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
     if (!entry) throw new SyncError('missing', 'ไฟล์ของตอนนี้ยังไม่อยู่ใน Drive เปิดเว็บทิ้งไว้บนเครื่องที่อัปโหลดจนซิงก์เสร็จก่อน');
     const { files } = await unpack(await (await content(entry.fileId)).blob());
     const file = { ...files[0], id };
-    await run(['episodes', 'files'], 'readwrite', s => {
-      s('episodes').get(id).onsuccess = event => { if (event.target.result) s('files').put(file); };
-    });
+    await saveBlobs(record => run(['episodes', 'files'], 'readwrite', s => {
+      s('episodes').get(id).onsuccess = event => { if (event.target.result) s('files').put(record); };
+    }), file);
     return file;
   }
 

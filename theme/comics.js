@@ -67,7 +67,7 @@
   // Object URLs live as long as the current screen.
   let urls = [];
   const objectUrl = blob => {
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(toBlob(blob));
     urls.push(url);
     return url;
   };
@@ -126,6 +126,29 @@
     });
   }
 
+  // Safari refuses to store Blobs while browsing privately. There they are kept as { type, bytes }, and whatever reads
+  // a stored picture or page goes through toBlob, which takes both.
+  let blobsAsBytes = false;
+  const toBlob = data => (!data || data instanceof Blob ? data : new Blob([data.bytes], { type: data.type }));
+  const toBytes = async data => (data instanceof Blob ? { type: data.type, bytes: await data.arrayBuffer() } : data);
+  const mapAssets = async (assets, change) => Object.fromEntries(await Promise.all(Object.entries(assets).map(async ([path, data]) => [path, await change(data)])));
+  async function withoutBlobs(record) {
+    const out = { ...record };
+    for (const key of ['cover', 'html']) if (out[key]) out[key] = await toBytes(out[key]);
+    if (out.assets) out.assets = await mapAssets(out.assets, toBytes);
+    return out;
+  }
+
+  // Calls write(...records), and once more with plain bytes if the browser would not take the Blobs in them.
+  async function saveBlobs(write, ...records) {
+    if (!blobsAsBytes) {
+      try { return await write(...records); } catch (err) { if (err?.name === 'QuotaExceededError') throw err; }
+    }
+    const result = await write(...await Promise.all(records.map(withoutBlobs)));
+    blobsAsBytes = true;
+    return result;
+  }
+
   const byTitle = (a, b) => collator.compare(a.title, b.title);
   const db = {
     all: store => run(store, 'readonly', s => s(store).getAll()),
@@ -137,12 +160,12 @@
     }),
     episodesOf: async id => (await run('episodes', 'readonly', s => s('episodes').index('series').getAll(id))).sort(byTitle),
     // Writes everything for one episode together so a full disk never leaves half an episode behind.
-    putEpisode: (series, episode, file) => run(['series', 'episodes', 'files', 'deleted'], 'readwrite', s => {
-      s('series').put(series);
+    putEpisode: (series, episode, file) => saveBlobs((seriesRecord, fileRecord) => run(['series', 'episodes', 'files', 'deleted'], 'readwrite', s => {
+      s('series').put(seriesRecord);
       s('episodes').put(episode);
-      s('files').put(file);
+      s('files').put(fileRecord);
       for (const id of [series.id, episode.id]) s('deleted').delete(id);
-    }),
+    }), series, file),
     remove: (episodeIds, seriesId) => run(['series', 'episodes', 'files', 'deleted'], 'readwrite', s => {
       const at = Date.now();
       for (const id of episodeIds) {
@@ -551,7 +574,8 @@
   function pack({ series, episodes, files }) {
     const chunks = [];
     let offset = 0;
-    const ref = blob => {
+    const ref = data => {
+      const blob = toBlob(data);
       if (!blob) return null;
       chunks.push(blob);
       const out = { at: offset, size: blob.size, type: blob.type };
@@ -715,7 +739,7 @@
         const cover = item && await makeCover(item.file);
         if (!cover) return toast('เปิดรูปนี้ไม่ได้');
         const now = Date.now();
-        await db.update('series', id, { cover, coverAt: now, coverHas: now });
+        await saveBlobs(fields => db.update('series', id, fields), { cover, coverAt: now, coverHas: now });
         changed();
         route();
       },
@@ -898,6 +922,7 @@
       showNote(`กำลังโหลด ${ep.title} จาก Google Drive (${fmtSize(ep.size)})`);
       record = await sync.download(id);
     }
+    record = { ...record, html: toBlob(record.html), assets: await mapAssets(record.assets, toBlob) };
     const index = siblings.findIndex(s => s.id === id);
     const [prev, next] = [siblings[index - 1], siblings[index + 1]];
     const prefs = { ...PREFS, ...series.prefs };
@@ -1127,7 +1152,7 @@
   const DRIVE_FOLDER = 'ชั้นการ์ตูน';
   const clientId = document.querySelector('main').dataset.clientId;
   const sync = clientId ? window.createComicSync({
-    clientId, folderName: DRIVE_FOLDER, run, pack, unpack,
+    clientId, folderName: DRIVE_FOLDER, run, saveBlobs, toBlob, pack, unpack,
     canLeave: () => !importing && !$('dialog[open]'),
     onStatus: (status, before) => {
       for (const el of $$('[data-sync]')) el.replaceWith(syncLine());
