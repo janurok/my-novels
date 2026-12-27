@@ -1,4 +1,5 @@
 // Comic shelf: upload HTML comics, keep them in this browser (IndexedDB) and read them offline. No dependencies.
+// With a Google client ID configured, comics-sync.js adds sign-in and keeps every device in step through Drive.
 // Uploaded HTML is untrusted. It is either parsed inertly with DOMParser or run in a sandboxed iframe without
 // allow-same-origin, so its scripts can never reach the library, the novel settings or the rest of the site.
 (() => {
@@ -59,6 +60,7 @@
   function explain(err) {
     console.error(err);
     if (err?.name === 'QuotaExceededError') return 'พื้นที่ในเบราว์เซอร์เต็ม ลองลบเรื่องที่ไม่อ่านแล้ว หรือเพิ่มทีละน้อยลง';
+    if (typeof err?.code === 'string') return err.message; // written for the person already
     return `ทำรายการไม่สำเร็จ: ${err?.message || err}`;
   }
 
@@ -71,21 +73,47 @@
   };
 
   // ---------- storage ----------
-  // series:   { id, title, cover: Blob?, prefs, addedAt }
-  // episodes: { id, seriesId, title, fileName, view, pages, size, warn, addedAt, progress, store (what the comic itself saved) }
-  // files:    { id (= episode id), dir, html: Blob, assets: { path: Blob } }
+  // series:   { id, title, cover: Blob?, prefs, addedAt, updatedAt, coverAt, coverHas (which coverAt the blob is) }
+  // episodes: { id, seriesId, title, fileName, view, pages, size, warn, addedAt, updatedAt, contentAt, progress, store (what the comic itself saved) }
+  // files:    { id (= episode id), dir, html: Blob, assets: { path: Blob } }. Missing while an episode is only in Drive.
+  // deleted:  { id, at }, so a sync removes the item everywhere instead of bringing it back
 
   let dbPromise;
   const openDb = () => (dbPromise ??= new Promise((resolve, reject) => {
-    const req = indexedDB.open('comic-shelf', 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore('series', { keyPath: 'id' });
-      req.result.createObjectStore('episodes', { keyPath: 'id' }).createIndex('series', 'seriesId');
-      req.result.createObjectStore('files', { keyPath: 'id' });
+    const req = indexedDB.open('comic-shelf', 2);
+    req.onupgradeneeded = ({ oldVersion }) => {
+      if (oldVersion < 1) {
+        req.result.createObjectStore('series', { keyPath: 'id' });
+        req.result.createObjectStore('episodes', { keyPath: 'id' }).createIndex('series', 'seriesId');
+        req.result.createObjectStore('files', { keyPath: 'id' });
+      }
+      req.result.createObjectStore('deleted', { keyPath: 'id' });
+      for (const name of ['series', 'episodes']) {
+        req.transaction.objectStore(name).openCursor().onsuccess = ({ target: { result: cursor } }) => {
+          if (!cursor) return;
+          cursor.update(stamped(name, cursor.value));
+          cursor.continue();
+        };
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      req.result.onversionchange = () => req.result.close(); // lets a newer version in another tab upgrade
+      resolve(req.result);
+    };
+    req.onblocked = () => toast('ปิดแท็บชั้นการ์ตูนอื่นที่เปิดค้างไว้ก่อน');
     req.onerror = () => reject(req.error);
   }));
+
+  // Fills in the change times that records from the first version, or from its backups, do not have.
+  function stamped(name, item) {
+    const out = { updatedAt: item.addedAt, ...item };
+    if (name === 'episodes') out.contentAt ??= item.addedAt;
+    else if (item.cover) {
+      out.coverAt ??= item.addedAt;
+      out.coverHas ??= out.coverAt;
+    }
+    return out;
+  }
 
   async function run(stores, mode, work) {
     const conn = await openDb();
@@ -101,20 +129,30 @@
   const db = {
     all: store => run(store, 'readonly', s => s(store).getAll()),
     get: (store, id) => run(store, 'readonly', s => s(store).get(id)),
-    put: (store, item) => run(store, 'readwrite', s => { s(store).put(item); }),
+    keys: store => run(store, 'readonly', s => s(store).getAllKeys()),
+    // Changes only the given fields of the stored record, which a sync may have updated since it was read.
+    update: (store, id, fields) => run(store, 'readwrite', s => {
+      s(store).get(id).onsuccess = event => { if (event.target.result) s(store).put({ ...event.target.result, ...fields }); };
+    }),
     episodesOf: async id => (await run('episodes', 'readonly', s => s('episodes').index('series').getAll(id))).sort(byTitle),
     // Writes everything for one episode together so a full disk never leaves half an episode behind.
-    putEpisode: (series, episode, file) => run(['series', 'episodes', 'files'], 'readwrite', s => {
+    putEpisode: (series, episode, file) => run(['series', 'episodes', 'files', 'deleted'], 'readwrite', s => {
       s('series').put(series);
       s('episodes').put(episode);
       s('files').put(file);
+      for (const id of [series.id, episode.id]) s('deleted').delete(id);
     }),
-    remove: (episodeIds, seriesId) => run(['series', 'episodes', 'files'], 'readwrite', s => {
+    remove: (episodeIds, seriesId) => run(['series', 'episodes', 'files', 'deleted'], 'readwrite', s => {
+      const at = Date.now();
       for (const id of episodeIds) {
         s('episodes').delete(id);
         s('files').delete(id);
+        s('deleted').put({ id, at });
       }
-      if (seriesId) s('series').delete(seriesId);
+      if (seriesId) {
+        s('series').delete(seriesId);
+        s('deleted').put({ id: seriesId, at });
+      }
     }),
   };
 
@@ -480,21 +518,26 @@
   async function saveDrafts(drafts, seriesTitle, onStep) {
     const name = seriesTitle || drafts[0].title;
     let series = (await db.all('series')).find(s => collator.compare(s.title, name) === 0);
-    series ??= { id: crypto.randomUUID(), title: name, cover: null, prefs: { ...PREFS }, addedAt: Date.now() };
+    const now = Date.now();
+    series ??= { id: crypto.randomUUID(), title: name, cover: null, prefs: { ...PREFS }, addedAt: now, updatedAt: now };
     const existing = new Map((await db.episodesOf(series.id)).map(ep => [ep.title, ep]));
     for (const [i, draft] of drafts.entries()) {
       onStep(i + 1, drafts.length);
-      series.cover ??= await makeCover(draft.coverBlob);
+      if (!series.cover && !series.coverAt) {
+        series.cover = await makeCover(draft.coverBlob);
+        if (series.cover) series.coverAt = series.coverHas = now;
+      }
       const old = existing.get(draft.title);
       const episode = {
         id: old?.id ?? crypto.randomUUID(), seriesId: series.id, title: draft.title, fileName: draft.fileName,
         view: draft.view, pages: draft.pages, size: draft.size, warn: draft.warn,
-        addedAt: old?.addedAt ?? Date.now(), progress: old?.progress ?? null, store: old?.store,
+        addedAt: old?.addedAt ?? now, updatedAt: now, contentAt: now, progress: old?.progress ?? null, store: old?.store,
       };
       await db.putEpisode(series, episode, { id: episode.id, dir: draft.dir, html: draft.html, assets: draft.assets });
       existing.set(draft.title, episode);
     }
     navigator.storage?.persist?.(); // asks the browser not to clear the library when disk space runs low
+    changed();
     return series.id;
   }
 
@@ -504,7 +547,7 @@
 
   const MAGIC = 'COMICSHELF1\n';
 
-  async function exportLibrary() {
+  function pack({ series, episodes, files }) {
     const chunks = [];
     let offset = 0;
     const ref = blob => {
@@ -514,18 +557,23 @@
       offset += blob.size;
       return out;
     };
-    const [series, episodes, files] = await Promise.all([db.all('series'), db.all('episodes'), db.all('files')]);
     const manifest = new TextEncoder().encode(JSON.stringify({
       series: series.map(s => ({ ...s, cover: ref(s.cover) })),
       episodes,
       files: files.map(f => ({ ...f, html: ref(f.html), assets: Object.entries(f.assets).map(([path, blob]) => [path, ref(blob)]) })),
     }));
-    const url = URL.createObjectURL(new Blob([MAGIC, new Uint32Array([manifest.length]), manifest, ...chunks]));
+    return new Blob([MAGIC, new Uint32Array([manifest.length]), manifest, ...chunks]);
+  }
+
+  async function exportLibrary() {
+    const [series, episodes, files] = await Promise.all([db.all('series'), db.all('episodes'), db.all('files')]);
+    const here = new Set(files.map(f => f.id));
+    const url = URL.createObjectURL(pack({ series, episodes: episodes.filter(ep => here.has(ep.id)), files }));
     h('a', { href: url, download: `comics-${new Date().toISOString().slice(0, 10)}.comicshelf` }).click();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
-  async function importLibrary(file) {
+  async function unpack(file) {
     const start = MAGIC.length + 4;
     if (await file.slice(0, MAGIC.length).text() !== MAGIC) throw new Error('ไฟล์นี้ไม่ใช่ไฟล์สำรองของชั้นการ์ตูน');
     const [length] = new Uint32Array(await file.slice(MAGIC.length, start).arrayBuffer());
@@ -535,14 +583,22 @@
       .reduce((max, r) => Math.max(max, r ? r.at + r.size : 0), 0);
     if (base + last > file.size) throw new Error('ไฟล์สำรองไม่ครบ อาจดาวน์โหลดมาไม่สมบูรณ์');
     const blob = r => (r ? file.slice(base + r.at, base + r.at + r.size, r.type) : null);
-    const seriesById = new Map(manifest.series.map(s => [s.id, { ...s, cover: blob(s.cover) }]));
-    const fileById = new Map(manifest.files.map(f => [f.id, f]));
-    for (const ep of manifest.episodes) {
-      const f = fileById.get(ep.id);
-      await db.putEpisode(seriesById.get(ep.seriesId), ep, { ...f, html: blob(f.html), assets: Object.fromEntries(f.assets.map(([path, r]) => [path, blob(r)])) });
-    }
+    return {
+      series: manifest.series.map(s => ({ ...s, cover: blob(s.cover) })),
+      episodes: manifest.episodes,
+      files: manifest.files.map(f => ({ ...f, html: blob(f.html), assets: Object.fromEntries(f.assets.map(([path, r]) => [path, blob(r)])) })),
+    };
+  }
+
+  async function importLibrary(file) {
+    const { series, episodes, files } = await unpack(file);
+    const updatedAt = Date.now(); // newer than any deletion, so restoring wins over it
+    const seriesById = new Map(series.map(s => [s.id, { ...stamped('series', s), updatedAt }]));
+    const fileById = new Map(files.map(f => [f.id, f]));
+    for (const ep of episodes) await db.putEpisode(seriesById.get(ep.seriesId), { ...stamped('episodes', ep), updatedAt }, fileById.get(ep.id));
     navigator.storage?.persist?.();
-    return manifest.episodes.length;
+    changed();
+    return episodes.length;
   }
 
   // ---------- shared pieces ----------
@@ -596,7 +652,7 @@
         h('h1', { class: 'hero-title' }, 'ชั้นการ์ตูน'),
         h('p', { class: 'hero-tagline' }, 'ลากไฟล์ HTML มาวางตรงไหนก็ได้ แล้วเปิดอ่านได้เลย'),
         uploadButtons(),
-        h('p', { class: 'meta' }, 'ไฟล์เก็บอยู่ในเบราว์เซอร์นี้เท่านั้น ไม่ได้ส่งขึ้นเซิร์ฟเวอร์')),
+        sync ? syncLine() : h('p', { class: 'meta' }, 'ไฟล์เก็บอยู่ในเบราว์เซอร์นี้เท่านั้น ไม่ได้ส่งขึ้นเซิร์ฟเวอร์')),
       showResume && h('a', { class: 'continue-card', href: `#/r/${resume.id}` },
         h('span', { class: 'continue-kicker' }, 'อ่านต่อจากที่ค้างไว้'),
         h('span', { class: 'continue-title' }, group.series.title),
@@ -628,6 +684,14 @@
       },
     });
     const used = episodes.reduce((sum, ep) => sum + ep.size, 0);
+    if (sync) {
+      return h('section', { class: 'library-tools' },
+        h('p', {}, `เข้าสู่ระบบด้วย ${sync.account.email} การ์ตูนทั้งหมด ${fmtSize(used)} เก็บอยู่ในโฟลเดอร์ "${DRIVE_FOLDER}" ใน Google Drive ของบัญชีนี้`),
+        h('div', { class: 'tool-row' },
+          episodes.length > 0 && h('button', { class: 'text-btn', type: 'button', onclick: () => exportLibrary().catch(err => toast(explain(err))) }, 'สำรองตอนที่อยู่ในเครื่อง'),
+          h('button', { class: 'text-btn', type: 'button', onclick: () => restore.click() }, 'กู้คืนจากไฟล์สำรอง'),
+          h('button', { class: 'text-btn is-danger', type: 'button', onclick: leave }, 'ออกจากระบบ'), restore));
+    }
     return h('section', { class: 'library-tools' },
       episodes.length > 0 && h('p', {}, `ใช้พื้นที่ ${fmtSize(used)} ถ้าล้างข้อมูลเบราว์เซอร์ การ์ตูนจะหายไปด้วย ควรสำรองไว้เป็นระยะ และใช้ไฟล์สำรองย้ายไปเครื่องอื่นได้`),
       h('div', { class: 'tool-row' },
@@ -640,7 +704,7 @@
   let managing = false;
 
   async function seriesView(id) {
-    const [series, episodes] = await Promise.all([db.get('series', id), db.episodesOf(id)]);
+    const [series, episodes, here] = await Promise.all([db.get('series', id), db.episodesOf(id), db.keys('files').then(keys => new Set(keys))]);
     if (!series) return go('#/');
     const resume = resumeOf(episodes);
     const started = Boolean(latestOf(episodes));
@@ -649,35 +713,56 @@
       onpick: async ([item]) => {
         const cover = item && await makeCover(item.file);
         if (!cover) return toast('เปิดรูปนี้ไม่ได้');
-        await db.put('series', { ...series, cover });
+        const now = Date.now();
+        await db.update('series', id, { cover, coverAt: now, coverHas: now });
+        changed();
         route();
       },
     });
 
+    const everywhere = sync ? 'ออกจากทุกเครื่องและจาก Google Drive' : 'ออกจากเครื่องนี้';
+
     const renameSeries = async () => {
       const title = prompt('ชื่อเรื่อง', series.title)?.trim();
       if (!title || title === series.title) return;
-      await db.put('series', { ...series, title });
+      await db.update('series', id, { title, updatedAt: Date.now() });
+      changed();
       route();
     };
     const removeSeries = async () => {
-      if (!confirm(`ลบ "${series.title}" ทั้งเรื่อง (${episodes.length} ตอน) ออกจากเครื่องนี้?`)) return;
+      if (!confirm(`ลบ "${series.title}" ทั้งเรื่อง (${episodes.length} ตอน) ${everywhere}?`)) return;
       await db.remove(episodes.map(ep => ep.id), series.id);
+      changed();
       managing = false;
       go('#/');
     };
     const renameEpisode = async ep => {
       const title = prompt('ชื่อตอน (ระบบเรียงตอนตามชื่อ)', ep.title)?.trim();
       if (!title || title === ep.title) return;
-      await db.put('episodes', { ...ep, title });
+      await db.update('episodes', ep.id, { title, updatedAt: Date.now() });
+      changed();
       route();
     };
     const removeEpisode = async ep => {
-      if (!confirm(`ลบ "${ep.title}" ออกจากเครื่องนี้?`)) return;
+      if (!confirm(`ลบ "${ep.title}" ${everywhere}?`)) return;
       const lastOne = episodes.length === 1;
       await db.remove([ep.id], lastOne && series.id);
+      changed();
       if (lastOne) go('#/');
       else route();
+    };
+
+    const missing = episodes.filter(ep => !here.has(ep.id));
+    const fetchAll = async event => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      try {
+        for (const [i, ep] of missing.entries()) {
+          btn.textContent = `กำลังโหลด ${i + 1}/${missing.length}`;
+          await sync.download(ep.id);
+        }
+      } catch (err) { toast(explain(err)); }
+      if (location.hash === `#/s/${id}`) route();
     };
 
     const status = ep => {
@@ -692,7 +777,10 @@
         h('div', {},
           h('h1', {}, series.title),
           h('p', { class: 'meta' }, `${episodes.length} ตอน · ${fmtSize(episodes.reduce((sum, ep) => sum + ep.size, 0))}`),
-          resume && h('div', { class: 'actions' }, h('a', { class: 'btn btn-primary', href: `#/r/${resume.id}` }, started ? 'อ่านต่อ' : 'เริ่มอ่าน')))),
+          resume && h('div', { class: 'actions' },
+            h('a', { class: 'btn btn-primary', href: `#/r/${resume.id}` }, started ? 'อ่านต่อ' : 'เริ่มอ่าน'),
+            sync && missing.length > 0 && h('button', { class: 'btn btn-quiet', type: 'button', onclick: fetchAll }, `โหลดไว้อ่านออฟไลน์ (${missing.length} ตอน)`)),
+          sync && syncLine())),
       h('div', { class: 'section-head' },
         h('h2', { class: 'section-title' }, 'ตอนทั้งหมด'),
         h('button', { class: 'text-btn', type: 'button', 'aria-pressed': String(managing), onclick: () => { managing = !managing; route(); } }, managing ? 'เสร็จแล้ว' : 'จัดการ')),
@@ -701,7 +789,7 @@
         h('button', { class: 'text-btn', type: 'button', onclick: () => coverInput.click() }, 'เปลี่ยนปก'),
         h('button', { class: 'text-btn is-danger', type: 'button', onclick: removeSeries }, 'ลบทั้งเรื่อง'), coverInput),
       h('ol', { class: 'ep-list' }, episodes.map(ep => h('li', {},
-        h('a', { href: `#/r/${ep.id}` }, h('span', { class: 'ep-title' }, ep.title), status(ep)),
+        h('a', { href: `#/r/${ep.id}` }, h('span', { class: 'ep-title' }, ep.title), !here.has(ep.id) && h('span', { class: 'ep-cloud' }, 'อยู่บน Drive'), status(ep)),
         managing && h('span', { class: 'ep-tools' },
           h('button', { class: 'text-btn', type: 'button', 'aria-label': `เปลี่ยนชื่อ ${ep.title}`, onclick: () => renameEpisode(ep) }, 'เปลี่ยนชื่อ'),
           h('button', { class: 'text-btn is-danger', type: 'button', 'aria-label': `ลบ ${ep.title}`, onclick: () => removeEpisode(ep) }, 'ลบ'))))),
@@ -741,14 +829,14 @@
     };
     let ready = false;
     let timer;
-    const report = () => {
+    const report = moved => {
       const el = scroller();
-      send({ ratio: el ? el.scrollTop / (el.scrollHeight - el.clientHeight) : null });
+      send({ moved, ratio: el ? el.scrollTop / (el.scrollHeight - el.clientHeight) : null });
     };
     addEventListener('scroll', () => {
       if (!ready) return;
       clearTimeout(timer);
-      timer = setTimeout(report, 120);
+      timer = setTimeout(report, 120, true);
     }, true);
     addEventListener('load', () => {
       // Same rule as mobile browsers: pages without a viewport tag were made for desktop, so shrink them to fit.
@@ -756,7 +844,7 @@
       if (!document.querySelector('meta[name="viewport" i]') && root.scrollWidth > innerWidth) root.style.zoom = innerWidth / root.scrollWidth;
       const el = scroller();
       if (el && init.ratio > 0) el.scrollTo({ top: init.ratio * (el.scrollHeight - el.clientHeight), behavior: 'instant' });
-      setTimeout(() => { ready = true; report(); }, 200);
+      setTimeout(() => { ready = true; report(false); }, 200);
     });
 
     // Relative links would navigate the frame to a page that does not exist. Let the reader handle them.
@@ -798,28 +886,38 @@
 
   let reader = null; // the open reader, or null on other screens
 
-  async function readerView(id) {
+  async function readerView(id, showNote) {
+    await sync?.freshen();
     const ep = await db.get('episodes', id);
     if (!ep) return go('#/');
-    const [series, record, siblings] = await Promise.all([db.get('series', ep.seriesId), db.get('files', id), db.episodesOf(ep.seriesId)]);
+    const [series, siblings] = await Promise.all([db.get('series', ep.seriesId), db.episodesOf(ep.seriesId)]);
+    let record = await db.get('files', id);
+    if (!record) {
+      if (!sync) throw new Error('ไม่เจอไฟล์ของตอนนี้ในเครื่อง');
+      showNote(`กำลังโหลด ${ep.title} จาก Google Drive (${fmtSize(ep.size)})`);
+      record = await sync.download(id);
+    }
     const index = siblings.findIndex(s => s.id === id);
     const [prev, next] = [siblings[index - 1], siblings[index + 1]];
     const prefs = { ...PREFS, ...series.prefs };
     const paged = ep.view === 'pages' && ep.pages.length > 0;
 
     // Saving is debounced while scrolling and flushed when the reader closes or the tab is hidden.
+    // Only real reading counts: opening an episode must not look newer than progress made on another device.
     let saveTimer;
     let dirty = false;
-    const flush = () => {
+    let touched = false;
+    const flush = async () => {
       clearTimeout(saveTimer);
-      if (!dirty) return undefined;
+      if (!dirty) return;
       dirty = false;
-      return db.put('episodes', ep).catch(err => toast(explain(err)));
+      await db.update('episodes', ep.id, { progress: ep.progress, store: ep.store }).catch(err => toast(explain(err)));
+      sync?.schedule(10000);
     };
     const remember = patch => {
       ep.progress = { ratio: 0, done: false, ...ep.progress, ...patch, at: Date.now() };
       if (ep.progress.ratio >= DONE_AT) ep.progress.done = true;
-      dirty = true;
+      dirty = touched = true;
       clearTimeout(saveTimer);
       saveTimer = setTimeout(flush, 600);
       meter.style.transform = `scaleX(${ep.progress.ratio})`;
@@ -853,19 +951,21 @@
     }
     if (!paged) root.append(barButton('shrink', 'แสดงแถบเครื่องมือ', { class: 'icon-btn exit-immersive', onclick: () => immerse(false) }));
 
-    const cleanups = [flush];
+    const cleanups = [];
     const listen = (target, type, fn) => {
       target.addEventListener(type, fn);
       cleanups.push(() => target.removeEventListener(type, fn));
     };
-    listen(document, 'visibilitychange', () => { if (document.hidden) flush(); });
+    listen(document, 'visibilitychange', () => { if (document.hidden) flush().then(() => sync?.sync()); });
     listen(window, 'pagehide', flush);
     listen(document, 'fullscreenchange', () => { if (!document.fullscreenElement) root.classList.remove('is-immersive'); });
 
     const api = {
       ep, series, prefs, paged, root,
-      close: () => {
+      close: async () => {
         cleanups.forEach(fn => fn());
+        await flush();
+        if (touched) sync?.schedule(500); // the next thing may be picking up another device
         if (document.fullscreenElement) document.exitFullscreen();
       },
       start: () => {},
@@ -881,9 +981,8 @@
       frame.srcdoc = await frameHtml(record, { token, ratio: ep.progress?.done ? 0 : ep.progress?.ratio ?? 0, store: ep.store ?? {} });
       listen(window, 'message', ({ source, data }) => {
         if (source !== frame.contentWindow || data?.comic !== token) return;
-        if (data.ratio === null) remember({}); // nothing to scroll: a slide-style comic that keeps its own place
-        else if (Number.isFinite(data.ratio)) {
-          remember({ ratio: clamp01(data.ratio) });
+        if (Number.isFinite(data.ratio)) { // null means nothing to scroll: a slide-style comic that keeps its own place
+          if (data.moved) remember({ ratio: clamp01(data.ratio) });
           counter.textContent = `${Math.round(clamp01(data.ratio) * 100)}%`;
         }
         if (data.store && typeof data.store === 'object' && JSON.stringify(data.store).length < 200000) {
@@ -950,7 +1049,6 @@
       };
       api.start = () => {
         settle();
-        remember({ ratio });
         const observer = new ResizeObserver(settle);
         observer.observe(stage);
         cleanups.push(() => observer.disconnect());
@@ -1008,19 +1106,79 @@
     const btn = event.target.closest('[data-opt]');
     if (!btn || !reader) return;
     const { opt, value } = btn.dataset;
-    const { ep, series, prefs } = reader;
+    const { ep, series, prefs, relayout } = reader;
     if (opt === 'view') {
       if (value === ep.view) return;
-      ep.view = value;
-      await db.put('episodes', ep);
+      await db.update('episodes', ep.id, { view: value, updatedAt: Date.now() });
+      changed();
       await route();
       return;
     }
     prefs[opt] = value;
     applyPrefs();
-    reader.relayout?.();
-    db.put('series', { ...series, prefs: { ...prefs } }).catch(err => toast(explain(err)));
+    relayout?.();
+    await db.update('series', series.id, { prefs: { ...prefs }, updatedAt: Date.now() }).catch(err => toast(explain(err)));
+    changed();
   });
+
+  // ---------- account ----------
+
+  const DRIVE_FOLDER = 'ชั้นการ์ตูน';
+  const clientId = document.querySelector('main').dataset.clientId;
+  const sync = clientId ? window.createComicSync({
+    clientId, folderName: DRIVE_FOLDER, run, pack, unpack,
+    canLeave: () => !importing && !$('dialog[open]'),
+    onStatus: (status, before) => {
+      for (const el of $$('[data-sync]')) el.replaceWith(syncLine());
+      if (status.state === 'auth' && before !== 'auth' && reader) toast('ยังไม่ได้ซิงก์หน้าที่อ่าน', { label: 'เชื่อมต่อ Google', run: () => sync.signIn() });
+    },
+    onChange: async () => {
+      if (!reader) {
+        if (!$('dialog[open]')) route();
+        return;
+      }
+      const { ep } = reader;
+      const now = await db.get('episodes', ep.id);
+      if (!(now?.progress?.at > (ep.progress?.at ?? 0)) || reader?.ep !== ep) return;
+      toast(now.progress.ratio > 0 ? `อีกเครื่องอ่านถึง ${Math.round(now.progress.ratio * 100)}%` : 'อีกเครื่องอ่านตอนนี้ไปแล้ว', { label: 'ไปตรงนั้น', run: () => route() });
+    },
+  }) : null;
+  const changed = () => sync?.schedule(1500);
+
+  // One line that always says whether this device is in step. onStatus swaps it in place.
+  function syncLine() {
+    const { state, text } = sync.status;
+    const button = (label, run) => h('button', { class: 'text-btn', type: 'button', onclick: run }, label);
+    const line = {
+      idle: [text || 'ไฟล์เก็บใน Google Drive ของคุณ', button('ซิงก์ตอนนี้', () => sync.sync())],
+      working: [text],
+      uploading: [`${text} อย่าเพิ่งปิดหน้านี้`],
+      offline: ['ออฟไลน์อยู่ จะซิงก์ให้เมื่อต่อเน็ต'],
+      auth: ['หยุดซิงก์ชั่วคราว', button('เชื่อมต่อ Google อีกครั้ง', () => sync.signIn())],
+      error: [text, button('ลองอีกครั้ง', () => sync.sync())],
+    }[state];
+    return h('p', { class: `meta sync-line is-${state}`, 'data-sync': true, role: 'status' }, line);
+  }
+
+  async function loginView() {
+    const waiting = (await db.keys('files')).length;
+    return h('div', { class: 'wrap login' },
+      h('h1', { class: 'hero-title' }, 'ชั้นการ์ตูน'),
+      h('p', { class: 'hero-tagline' }, 'ชั้นหนังสือส่วนตัว เข้าสู่ระบบเพื่ออ่าน'),
+      h('div', { class: 'actions' }, h('button', { class: 'btn btn-primary', type: 'button', onclick: () => sync.signIn() }, 'เข้าสู่ระบบด้วย Google')),
+      h('p', { class: 'meta' }, 'การ์ตูนเก็บใน Google Drive ของบัญชีที่เข้าสู่ระบบ เว็บนี้เห็นเฉพาะไฟล์ที่ตัวเองสร้าง ไม่เห็นไฟล์อื่นใน Drive'),
+      waiting > 0 && h('p', { class: 'meta' }, `มีการ์ตูนอยู่ในเครื่องนี้แล้ว ${waiting} ตอน เข้าสู่ระบบแล้วจะอัปโหลดขึ้น Drive ให้ `,
+        h('button', { class: 'text-btn', type: 'button', onclick: () => exportLibrary().catch(err => toast(explain(err))) }, 'สำรองเป็นไฟล์ก่อน')));
+  }
+
+  async function leave() {
+    const count = await sync.unsaved();
+    const risk = count === null ? '\n\nยังเช็คไม่ได้ว่าทุกตอนอยู่ใน Drive แล้วหรือยัง ตอนที่ยังไม่ได้ซิงก์จะหายไป' : count ? `\n\nมี ${count} ตอนที่ยังไม่ได้อัปโหลดขึ้น Drive ตอนเหล่านี้จะหายไป` : '';
+    if (!confirm(`ออกจากระบบ? การ์ตูนจะถูกลบออกจากเครื่องนี้ แต่ยังอยู่ใน Google Drive${risk}`)) return;
+    await sync.signOut();
+    if (location.hash === '#/' || !location.hash) route();
+    else go('#/');
+  }
 
   // ---------- routing ----------
 
@@ -1033,10 +1191,12 @@
     await reader?.close();
     reader = null;
     try {
-      const opened = kind === 'r' ? await readerView(id) : null;
+      const locked = sync && !sync.account;
+      const showNote = text => { if (mine === turn) app.replaceChildren(h('p', { class: 'empty', role: 'status' }, text)); };
+      const opened = kind === 'r' && !locked ? await readerView(id, showNote) : null;
       if (mine !== turn) return opened?.close(); // another screen was requested while this one was loading
       reader = opened ?? null;
-      const view = kind === 'r' ? opened?.root : kind === 's' ? await seriesView(id) : await libraryView();
+      const view = locked ? await loginView() : kind === 'r' ? opened?.root : kind === 's' ? await seriesView(id) : await libraryView();
       if (mine !== turn || !view) return;
       const sameScreen = app.dataset.route === location.hash;
       app.replaceChildren(view);
@@ -1049,7 +1209,11 @@
         $('.stage', view).focus({ preventScroll: true });
       } else if (!sameScreen) window.scrollTo(0, 0);
     } catch (err) {
-      if (mine === turn) app.replaceChildren(h('p', { class: 'empty' }, explain(err), ' ', h('a', { class: 'text-btn', href: '#/' }, 'กลับหน้าแรก')));
+      if (mine !== turn) return;
+      document.body.classList.remove('is-reading');
+      app.replaceChildren(h('div', { class: 'empty' }, h('p', {}, explain(err)), h('div', { class: 'actions is-centered' },
+        err.code === 'auth' && h('button', { class: 'btn btn-primary', type: 'button', onclick: () => sync.signIn() }, 'เชื่อมต่อ Google'),
+        h('a', { class: 'btn btn-quiet', href: kind === 'r' ? '#/' : location.hash, onclick: () => { if (kind !== 'r') route(); } }, kind === 'r' ? 'กลับหน้าแรก' : 'ลองอีกครั้ง'))));
     } finally {
       oldUrls.forEach(url => URL.revokeObjectURL(url));
     }
@@ -1057,7 +1221,7 @@
 
   // Dropping works anywhere on the page. On a series page the files join that series.
   let dragDepth = 0;
-  const hasFiles = event => !reader && Array.from(event.dataTransfer?.types ?? []).includes('Files');
+  const hasFiles = event => !reader && !(sync && !sync.account) && Array.from(event.dataTransfer?.types ?? []).includes('Files');
   const dragging = on => document.body.classList.toggle('is-dragging', on);
   addEventListener('dragenter', event => { if (hasFiles(event)) { dragDepth++; dragging(true); } });
   addEventListener('dragleave', event => { if (hasFiles(event) && --dragDepth <= 0) { dragDepth = 0; dragging(false); } });
@@ -1074,6 +1238,10 @@
   });
 
   addEventListener('hashchange', () => { managing = false; route(); });
-  route();
+  (async () => {
+    const message = await sync?.boot();
+    await route();
+    if (message) toast(message);
+  })();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(err => console.warn('offline mode unavailable', err));
 })();
