@@ -123,7 +123,7 @@ scripts/build.mjs           ตัวแปลง content/ เป็นเว็
 1. สร้างโปรเจกต์ใหม่ เช่น `comic-shelf`
 2. เปิดใช้ **Google Drive API** (APIs & Services → Library)
 3. ตั้งค่าหน้าขออนุญาต (Google Auth Platform → Get started): ใส่ชื่อแอป อีเมล และเลือก Audience เป็น **External**
-4. ที่หน้า Audience เพิ่มอีเมลของตัวเองใน **Test users** หรือกด **Publish app** (โหมด Testing เข้าได้เฉพาะอีเมลที่เพิ่มไว้ แต่ต้องกดอนุญาตใหม่ทุก 7 วัน)
+4. ที่หน้า Audience เพิ่มอีเมลของตัวเองใน **Test users** (โหมด Testing เข้าได้เฉพาะอีเมลที่เพิ่มไว้ แต่ต้องกดอนุญาตใหม่ทุก 7 วัน) ถ้าจะกด **Publish app** แทน Google ให้กรอกหน้า Branding เพิ่มก่อน
 5. ที่หน้า Clients สร้าง OAuth client แบบ **Web application** แล้วใส่
    - Authorized JavaScript origins: `https://janurok.github.io`
    - Authorized redirect URIs: `https://janurok.github.io/my-novels/comics/` (ต้องมี `/` ปิดท้าย)
