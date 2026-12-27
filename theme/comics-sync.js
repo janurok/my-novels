@@ -96,8 +96,12 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
   async function reconnectQuietly() {
     if (!account || hasToken() || navigator.standalone || sessionStorage.getItem(KEYS.noSilent)) return;
     try { await fetch(`${API}drive/v3/about?fields=user`, { signal: AbortSignal.timeout(5000), cache: 'no-store' }); } catch { return; }
-    if (canLeave()) signIn({ silent: true });
+    if (!canLeave()) return;
+    signIn({ silent: true });
+    await new Promise(() => {}); // the page is being replaced
   }
+
+  let settled = Promise.resolve(); // done once it is clear that no silent sign-in will replace the page
 
   // Call before the first screen is drawn. Resolves to a message for the person, or ''.
   async function boot() {
@@ -110,7 +114,7 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
     if (hasToken()) sync();
     else {
       setStatus(navigator.onLine ? 'auth' : 'offline');
-      if (!back) reconnectQuietly();
+      if (!back) settled = reconnectQuietly();
     }
     return message;
   }
@@ -436,6 +440,7 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
   return {
     boot, signIn, signOut, sync, schedule, freshen, download, unsaved,
     get account() { return account; },
+    get settled() { return settled; },
     get status() { return status; },
   };
 };
