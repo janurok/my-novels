@@ -466,6 +466,24 @@
     return prefix.replace(EPISODE_TAIL, '').trim() || drafts[0].docTitle.replace(EPISODE_TAIL, '').trim() || drafts[0].title;
   }
 
+  // What is left of a title without the story's name, brackets and doubled spaces: "Story  (ตอน 3-4)" and "ตอน 3-4" name the same episode.
+  const episodeKey = (title, story) => {
+    const flat = text => text.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+    const text = flat(title), name = flat(story);
+    return (text.startsWith(name) ? text.slice(name.length) : text).replace(/^[\s\-–:|(\[]+|[\s)\]]+$/g, '');
+  };
+
+  // The titles to save the files under. A file whose episode is already in the story takes that episode's exact title, so it replaces the episode.
+  // When two files or two episodes could be meant, the file keeps its own title.
+  function matchTitles(titles, story, episodes) {
+    const keys = titles.map(title => episodeKey(title, story));
+    return titles.map((title, i) => {
+      if (!keys[i] || episodes.some(ep => ep.title === title) || keys.indexOf(keys[i]) !== keys.lastIndexOf(keys[i])) return title;
+      const same = episodes.filter(ep => episodeKey(ep.title, story) === keys[i]);
+      return same.length === 1 ? same[0].title : title;
+    });
+  }
+
   const describe = draft => {
     const parts = [draft.view === 'pages' ? `รูป ${draft.pages.length} หน้า` : 'แสดงตามไฟล์ต้นฉบับ', fmtSize(draft.size)];
     const warns = [];
@@ -475,7 +493,8 @@
   };
 
   let importing = false;
-  async function addComics(items, series = null) {
+  // offer: { series, onsaved } when another program suggests the names. An item may carry its own title.
+  async function addComics(items, series = null, offer = {}) {
     if (importing) return;
     const visible = items.filter(({ path }) => !path.split('/').some(part => part.startsWith('.') || part === '__MACOSX'));
     // Skip HTML inside "xxx_files" folders: those are frames and ads saved together with a page.
@@ -497,17 +516,34 @@
 
     try {
       const drafts = [];
-      for (const [i, { path, file }] of sources.entries()) {
+      for (const [i, { path, file, title }] of sources.entries()) {
         status.textContent = `กำลังอ่านไฟล์ ${i + 1} จาก ${sources.length}`;
-        drafts.push(await analyse(file, path, uploads));
+        const draft = await analyse(file, path, uploads);
+        drafts.push(title ? { ...draft, title } : draft);
         if (!dialog.open) return;
       }
       const all = (await db.all('series')).sort(byTitle);
-      const nameInput = h('input', { type: 'text', required: true, list: 'series-names', value: series?.title ?? guessSeries(drafts, sources.map(s => s.path)), autocomplete: 'off' });
+      const nameInput = h('input', { type: 'text', required: true, list: 'series-names', value: series?.title ?? (offer.series || guessSeries(drafts, sources.map(s => s.path))), autocomplete: 'off' });
       const rows = drafts.map(draft => {
         const input = h('input', { type: 'text', required: true, value: draft.title, 'aria-label': 'ชื่อตอน', autocomplete: 'off' });
-        return { draft, input, el: h('li', {}, input, ...describe(draft)) };
+        const note = h('span', { class: 'meta' });
+        const row = { draft, input, note, typed: false, el: h('li', {}, input, ...describe(draft), note) };
+        input.addEventListener('input', () => { row.typed = true; matchRows(); });
+        return row;
       });
+      const episodesOf = new Map(await Promise.all(all.map(async s => [s, await db.episodesOf(s.id)])));
+      // Titles the person typed stay as typed.
+      const matchRows = () => {
+        const story = all.find(s => collator.compare(s.title, nameInput.value.trim()) === 0);
+        const episodes = story ? episodesOf.get(story) : [];
+        const titles = matchTitles(rows.map(row => row.draft.title), story?.title ?? '', episodes);
+        for (const [i, row] of rows.entries()) {
+          if (!row.typed) row.input.value = titles[i];
+          row.note.textContent = !story ? '' : episodes.some(ep => ep.title === row.input.value.trim()) ? 'แทนที่ตอนเดิม' : 'ตอนใหม่';
+        }
+      };
+      nameInput.addEventListener('input', matchRows);
+      matchRows();
       const submit = h('button', { class: 'btn btn-primary', type: 'submit' }, `เพิ่ม ${drafts.length} ตอน`);
       const form = h('form', {
         onsubmit: async event => {
@@ -515,6 +551,7 @@
           submit.disabled = true;
           try {
             const saved = await saveDrafts(rows.map(row => ({ ...row.draft, title: row.input.value.trim() || row.draft.title })), nameInput.value.trim(), (n, count) => { submit.textContent = `กำลังบันทึก ${n}/${count}`; });
+            offer.onsaved?.();
             dialog.close();
             if (location.hash === `#/s/${saved}`) route();
             else go(`#/s/${saved}`);
@@ -527,7 +564,7 @@
       },
         h('label', { class: 'field' }, 'ชื่อเรื่อง', nameInput),
         h('datalist', { id: 'series-names' }, all.map(s => h('option', { value: s.title }))),
-        h('p', { class: 'meta' }, 'ถ้าชื่อเรื่องตรงกับที่มีอยู่ ตอนใหม่จะต่อเข้าเรื่องเดิม และตอนชื่อซ้ำจะแทนที่ไฟล์เดิม'),
+        h('p', { class: 'meta' }, 'ถ้าชื่อเรื่องตรงกับที่มีอยู่ ตอนใหม่จะต่อเข้าเรื่องเดิม และตอนที่มีอยู่แล้วจะแทนที่ไฟล์เดิม'),
         h('ol', { class: 'draft-list' }, rows.map(row => row.el)),
         h('div', { class: 'actions' }, submit, h('button', { class: 'btn btn-quiet', type: 'button', onclick: () => dialog.close() }, 'ยกเลิก')),
       );
@@ -563,6 +600,52 @@
     navigator.storage?.persist?.(); // asks the browser not to clear the library when disk space runs low
     changed();
     return series.id;
+  }
+
+  // ---------- from Image Grabber ----------
+  // The Mac app opens #/from/<port>/<key> and offers its finished files on this computer's own address (127.0.0.1).
+  // Only that address is ever contacted, and nothing is added before the person confirms it in the usual dialog.
+
+  const blockedByBrowser = async () => {
+    for (const name of ['loopback-network', 'local-network-access']) {
+      try { return (await navigator.permissions.query({ name })).state === 'denied'; } catch { /* this browser does not know the name */ }
+    }
+    return false;
+  };
+
+  let receiving = false;
+  async function receive(port, key, showNote) {
+    if (receiving || importing) return;
+    receiving = true;
+    const leaveRoute = () => { history.replaceState(null, '', '#/'); route(); };
+    try {
+      if (!/^\d{2,5}$/.test(port) || !/^[\w-]{20,100}$/.test(key)) throw Object.assign(new Error('ลิงก์จากแอปไม่ถูกต้อง กดส่งจากแอปใหม่อีกครั้ง'), { code: 'link' });
+      const base = `http://127.0.0.1:${Number(port)}/${key}/`;
+      const get = async (path, options) => {
+        const res = await fetch(base + path, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', ...options }).catch(async () => {
+          throw Object.assign(new Error(await blockedByBrowser()
+            ? 'เบราว์เซอร์ไม่ให้เว็บนี้รับไฟล์จากเครื่องนี้ กดไอคอนหน้า URL แล้วอนุญาตเรื่องเครือข่ายหรือแอปในเครื่อง จากนั้นกดส่งจากแอปใหม่'
+            : 'รับไฟล์จากแอปไม่ได้ ใช้ Chrome บน Mac เครื่องเดียวกับแอป เปิดแอปทิ้งไว้ แล้วกดส่งใหม่'), { code: 'app' });
+        });
+        if (!res.ok) throw Object.assign(new Error('แอปหยุดส่งแล้ว กดส่งจากแอปใหม่อีกครั้ง'), { code: 'app' });
+        return res;
+      };
+      showNote('กำลังติดต่อแอป Image Grabber ถ้าเบราว์เซอร์ถาม ให้กดอนุญาต');
+      const list = await (await get('list')).json();
+      const items = [];
+      for (const [i, { name, title }] of list.files.entries()) {
+        showNote(`กำลังรับจากแอป ${i + 1}/${list.files.length}`);
+        const blob = await (await get(`file/${i}`)).blob();
+        items.push({ path: String(name).replace(/[\\/]/g, ' '), title: String(title || ''), file: new File([blob], String(name), { type: 'text/html' }) });
+      }
+      leaveRoute();
+      await addComics(items, null, { series: String(list.series || ''), onsaved: () => { get('done', { method: 'POST' }).catch(() => {}); } });
+    } catch (err) {
+      leaveRoute();
+      toast(explain(err));
+    } finally {
+      receiving = false;
+    }
   }
 
   // ---------- backup ----------
@@ -1153,7 +1236,7 @@
   const clientId = document.querySelector('main').dataset.clientId;
   const sync = clientId ? window.createComicSync({
     clientId, folderName: DRIVE_FOLDER, run, saveBlobs, toBlob, pack, unpack,
-    canLeave: () => !importing && !$('dialog[open]'),
+    canLeave: () => !importing && !receiving && !$('dialog[open]'),
     onStatus: (status, before) => {
       for (const el of $$('[data-sync]')) el.replaceWith(syncLine());
       if (status.state === 'auth' && before !== 'auth' && reader) toast('ยังไม่ได้ซิงก์หน้าที่อ่าน', { label: 'เชื่อมต่อ Google', run: () => sync.signIn() });
@@ -1211,7 +1294,7 @@
   let turn = 0;
   async function route() {
     const mine = ++turn;
-    const [, kind, id] = location.hash.split('/');
+    const [, kind, id, key] = location.hash.split('/');
     const oldUrls = urls;
     urls = [];
     await reader?.close();
@@ -1219,6 +1302,12 @@
     try {
       const locked = sync && !sync.account;
       const showNote = text => { if (mine === turn) app.replaceChildren(h('p', { class: 'empty', role: 'status' }, text)); };
+      if (kind === 'from' && !locked) {
+        showNote('กำลังเตรียมรับไฟล์จากแอป');
+        await sync?.settled; // a silent sign-in leaves this page and comes back to the same address
+        if (mine === turn) receive(id, key, text => { if (location.hash.startsWith('#/from/')) app.replaceChildren(h('p', { class: 'empty', role: 'status' }, text)); });
+        return;
+      }
       const opened = kind === 'r' && !locked ? await readerView(id, showNote) : null;
       if (mine !== turn) return opened?.close(); // another screen was requested while this one was loading
       reader = opened ?? null;
