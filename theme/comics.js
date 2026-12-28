@@ -443,6 +443,24 @@
     return prefix.replace(EPISODE_TAIL, '').trim() || drafts[0].docTitle.replace(EPISODE_TAIL, '').trim() || drafts[0].title;
   }
 
+  // What is left of a title without the story's name, brackets and doubled spaces: "Story  (ตอน 3-4)" and "ตอน 3-4" name the same episode.
+  const episodeKey = (title, story) => {
+    const flat = text => text.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+    const text = flat(title), name = flat(story);
+    return (text.startsWith(name) ? text.slice(name.length) : text).replace(/^[\s\-–:|(\[]+|[\s)\]]+$/g, '');
+  };
+
+  // The titles to save the files under. A file whose episode is already in the story takes that episode's exact title, so it replaces the episode.
+  // When two files or two episodes could be meant, the file keeps its own title.
+  function matchTitles(titles, story, episodes) {
+    const keys = titles.map(title => episodeKey(title, story));
+    return titles.map((title, i) => {
+      if (!keys[i] || episodes.some(ep => ep.title === title) || keys.indexOf(keys[i]) !== keys.lastIndexOf(keys[i])) return title;
+      const same = episodes.filter(ep => episodeKey(ep.title, story) === keys[i]);
+      return same.length === 1 ? same[0].title : title;
+    });
+  }
+
   const describe = draft => {
     const parts = [draft.view === 'pages' ? `รูป ${draft.pages.length} หน้า` : 'แสดงตามไฟล์ต้นฉบับ', fmtSize(draft.size)];
     const warns = [];
@@ -485,8 +503,24 @@
       const nameInput = h('input', { type: 'text', required: true, list: 'series-names', value: series?.title ?? (offer.series || guessSeries(drafts, sources.map(s => s.path))), autocomplete: 'off' });
       const rows = drafts.map(draft => {
         const input = h('input', { type: 'text', required: true, value: draft.title, 'aria-label': 'ชื่อตอน', autocomplete: 'off' });
-        return { draft, input, el: h('li', {}, input, ...describe(draft)) };
+        const note = h('span', { class: 'meta' });
+        const row = { draft, input, note, typed: false, el: h('li', {}, input, ...describe(draft), note) };
+        input.addEventListener('input', () => { row.typed = true; matchRows(); });
+        return row;
       });
+      const episodesOf = new Map(await Promise.all(all.map(async s => [s, await db.episodesOf(s.id)])));
+      // Titles the person typed stay as typed.
+      const matchRows = () => {
+        const story = all.find(s => collator.compare(s.title, nameInput.value.trim()) === 0);
+        const episodes = story ? episodesOf.get(story) : [];
+        const titles = matchTitles(rows.map(row => row.draft.title), story?.title ?? '', episodes);
+        for (const [i, row] of rows.entries()) {
+          if (!row.typed) row.input.value = titles[i];
+          row.note.textContent = !story ? '' : episodes.some(ep => ep.title === row.input.value.trim()) ? 'แทนที่ตอนเดิม' : 'ตอนใหม่';
+        }
+      };
+      nameInput.addEventListener('input', matchRows);
+      matchRows();
       const submit = h('button', { class: 'btn btn-primary', type: 'submit' }, `เพิ่ม ${drafts.length} ตอน`);
       const form = h('form', {
         onsubmit: async event => {
@@ -507,7 +541,7 @@
       },
         h('label', { class: 'field' }, 'ชื่อเรื่อง', nameInput),
         h('datalist', { id: 'series-names' }, all.map(s => h('option', { value: s.title }))),
-        h('p', { class: 'meta' }, 'ถ้าชื่อเรื่องตรงกับที่มีอยู่ ตอนใหม่จะต่อเข้าเรื่องเดิม และตอนชื่อซ้ำจะแทนที่ไฟล์เดิม'),
+        h('p', { class: 'meta' }, 'ถ้าชื่อเรื่องตรงกับที่มีอยู่ ตอนใหม่จะต่อเข้าเรื่องเดิม และตอนที่มีอยู่แล้วจะแทนที่ไฟล์เดิม'),
         h('ol', { class: 'draft-list' }, rows.map(row => row.el)),
         h('div', { class: 'actions' }, submit, h('button', { class: 'btn btn-quiet', type: 'button', onclick: () => dialog.close() }, 'ยกเลิก')),
       );
