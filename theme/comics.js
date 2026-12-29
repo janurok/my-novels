@@ -843,7 +843,8 @@
       try {
         for (const [i, ep] of missing.entries()) {
           btn.textContent = `กำลังโหลด ${i + 1}/${missing.length}`;
-          await sync.download(ep.id);
+          const { saveError } = await sync.download(ep.id);
+          if (saveError) throw saveError;
         }
       } catch (err) { toast(explain(err)); }
       if (location.hash === `#/s/${id}`) route();
@@ -972,15 +973,28 @@
 
   async function readerView(id, showNote) {
     await sync?.freshen();
-    const ep = await db.get('episodes', id);
+    let ep = await db.get('episodes', id);
     if (!ep) return go('#/');
-    const [series, siblings] = await Promise.all([db.get('series', ep.seriesId), db.episodesOf(ep.seriesId)]);
     let record = await db.get('files', id);
     if (!record) {
       if (!sync) throw new Error('ไม่เจอไฟล์ของตอนนี้ในเครื่อง');
-      showNote(`กำลังโหลด ${ep.title} จาก Google Drive (${fmtSize(ep.size)})`);
-      record = await sync.download(id);
+      const note = more => showNote(`กำลังโหลด ${ep.title} จาก Google Drive (${more})`);
+      note(fmtSize(ep.size));
+      let shown = 0;
+      const { file, saveError } = await sync.download(id, ({ got, size, waiting }) => {
+        if (!waiting && Date.now() - shown < 250) return;
+        shown = Date.now();
+        note(waiting ? `${got ? `ได้แล้ว ${Math.floor((got / size) * 100)}% ` : ''}เน็ตสะดุด กำลังต่อใหม่` : `${fmtSize(got)} จาก ${fmtSize(size)}`);
+      });
+      record = file;
+      if (saveError) {
+        console.error(saveError);
+        toast('อ่านได้ แต่เก็บลงเครื่องนี้ไม่ได้ พื้นที่อาจเต็ม ครั้งหน้าต้องโหลดใหม่');
+      }
+      ep = await db.get('episodes', id); // a sync may have changed it meanwhile
+      if (!ep) return go('#/');
     }
+    const [series, siblings] = await Promise.all([db.get('series', ep.seriesId), db.episodesOf(ep.seriesId)]);
     const index = siblings.findIndex(s => s.id === id);
     const [prev, next] = [siblings[index - 1], siblings[index + 1]];
     const prefs = { ...PREFS, ...series.prefs };
@@ -1217,6 +1231,8 @@
       if (status.state === 'auth' && before !== 'auth' && reader) toast('ยังไม่ได้ซิงก์หน้าที่อ่าน', { label: 'เชื่อมต่อ Google', run: () => sync.signIn() });
     },
     onChange: async () => {
+      // Drawing again now would start opening the episode a second time. It reads the newest records itself.
+      if (opening) return;
       if (!reader) {
         if (!$('dialog[open]')) route();
         return;
@@ -1267,9 +1283,11 @@
   // ---------- routing ----------
 
   let turn = 0;
+  let opening = false; // an episode is being fetched or laid out
   async function route() {
     const mine = ++turn;
     const [, kind, id, key] = location.hash.split('/');
+    opening = kind === 'r';
     const oldUrls = urls;
     urls = [];
     await reader?.close();
@@ -1302,9 +1320,11 @@
       if (mine !== turn) return;
       document.body.classList.remove('is-reading');
       app.replaceChildren(h('div', { class: 'empty' }, h('p', {}, explain(err)), h('div', { class: 'actions is-centered' },
-        err.code === 'auth' && h('button', { class: 'btn btn-primary', type: 'button', onclick: () => sync.signIn() }, 'เชื่อมต่อ Google'),
+        err.code === 'auth' ? h('button', { class: 'btn btn-primary', type: 'button', onclick: () => sync.signIn() }, 'เชื่อมต่อ Google')
+          : kind === 'r' && h('button', { class: 'btn btn-primary', type: 'button', onclick: () => route() }, 'ลองอีกครั้ง'),
         h('a', { class: 'btn btn-quiet', href: kind === 'r' ? '#/' : location.hash, onclick: () => { if (kind !== 'r') route(); } }, kind === 'r' ? 'กลับหน้าแรก' : 'ลองอีกครั้ง'))));
     } finally {
+      if (mine === turn) opening = false;
       oldUrls.forEach(url => URL.revokeObjectURL(url));
     }
   }

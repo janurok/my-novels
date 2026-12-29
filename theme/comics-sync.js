@@ -27,9 +27,10 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
   };
 
   class SyncError extends Error {
-    constructor(code, message) {
+    constructor(code, message, status = 0) {
       super(message);
       this.code = code;
+      this.status = status; // the HTTP answer, when there was one
     }
   }
   const authError = () => new SyncError('auth', 'ต้องเชื่อมต่อ Google อีกครั้งก่อน');
@@ -145,7 +146,7 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
     const reason = (await res.json().catch(() => null))?.error?.errors?.[0]?.reason;
     if (reason === 'storageQuotaExceeded') throw new SyncError('quota', 'พื้นที่ Google Drive เต็ม ตอนที่เหลือยังอยู่ในเครื่องนี้');
     if (reason === 'accessNotConfigured') throw new SyncError('setup', 'ยังไม่ได้เปิดใช้ Google Drive API ในโปรเจกต์ Google Cloud');
-    throw new SyncError('http', `Google Drive ตอบกลับ ${res.status}${reason ? ` (${reason})` : ''}`);
+    throw new SyncError('http', `Google Drive ตอบกลับ ${res.status}${reason ? ` (${reason})` : ''}`, res.status);
   }
 
   async function listFiles() {
@@ -404,21 +405,119 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
     await Promise.race([merged, new Promise(resolve => { setTimeout(resolve, 2500); })]);
   }
 
-  async function download(id) {
-    if (!hasToken()) throw navigator.onLine ? authError() : new SyncError('offline', 'ตอนนี้ยังไม่ได้โหลดลงเครื่อง ต้องต่อเน็ตก่อน');
-    if (!remote) {
-      sync();
-      await merged;
-      if (!remote) throw status.state === 'auth' ? authError() : new SyncError('offline', status.text || 'ติดต่อ Google Drive ไม่ได้ ลองใหม่อีกครั้ง');
+  // ---------- opening an episode that is only in Drive ----------
+  // An episode is tens of megabytes and a mobile connection often drops on the way. What has arrived stays in memory,
+  // so after a drop, or when the person tries again, the rest is fetched instead of the whole file.
+
+  const STALL = 20000; // give up on a connection after this long without a single byte
+  const TRIES = 6; // in a row without any progress
+  const partial = new Map(); // "fileId:at" -> { parts, got }
+  const downloads = new Map(); // episode id -> { done, watchers }
+
+  // Asks for this one file, so opening an episode never waits for a whole sync, here or in another tab.
+  async function locate(id) {
+    const query = new URLSearchParams({ q: `trashed=false and appProperties has { key='id' and value='${id.replace(/['\\]/g, '\\$&')}' }`, fields: 'files(id,size,appProperties)' });
+    const { files } = await (await api(`drive/v3/files?${query}`, { signal: AbortSignal.timeout(STALL) })).json();
+    const [newest] = files.filter(f => f.appProperties.kind === 'episode').sort((a, b) => Number(b.appProperties.at) - Number(a.appProperties.at));
+    if (!newest) throw new SyncError('missing', 'ไฟล์ของตอนนี้ยังไม่อยู่ใน Drive เปิดเว็บทิ้งไว้บนเครื่องที่อัปโหลดจนซิงก์เสร็จก่อน');
+    return { fileId: newest.id, at: newest.appProperties.at, size: Number(newest.size) };
+  }
+
+  // Adds to job.parts until the file is complete. Throws when the connection ends or stops moving before that.
+  async function receive({ fileId, size }, job, onProgress) {
+    if (job.got >= size) return;
+    const stop = new AbortController();
+    let stallTimer;
+    const alive = () => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => stop.abort(), STALL);
+    };
+    alive();
+    try {
+      const res = await api(`drive/v3/files/${fileId}?alt=media`, { headers: { Range: `bytes=${job.got}-` }, signal: stop.signal });
+      if (res.status !== 206) Object.assign(job, { parts: [], got: 0 }); // the whole file after all
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        job.parts.push(value);
+        job.got += value.length;
+        alive();
+        onProgress({ got: job.got, size });
+      }
+    } catch (err) {
+      throw err instanceof SyncError ? err : new SyncError('offline', '');
+    } finally {
+      clearTimeout(stallTimer);
     }
-    const entry = remote?.get(`episode:${id}`);
-    if (!entry) throw new SyncError('missing', 'ไฟล์ของตอนนี้ยังไม่อยู่ใน Drive เปิดเว็บทิ้งไว้บนเครื่องที่อัปโหลดจนซิงก์เสร็จก่อน');
-    const { files } = await unpack(await (await content(entry.fileId)).blob());
-    const file = { ...files[0], id };
-    await run(['episodes', 'files'], 'readwrite', s => {
-      s('episodes').get(id).onsuccess = event => { if (event.target.result) s('files').put(file); };
-    });
-    return file;
+    if (job.got < size) throw new SyncError('offline', '');
+  }
+
+  // Resolves early when the connection comes back.
+  const pause = ms => new Promise(resolve => {
+    const go = () => {
+      clearTimeout(waiting);
+      removeEventListener('online', go);
+      resolve();
+    };
+    const waiting = setTimeout(go, ms);
+    addEventListener('online', go);
+  });
+
+  async function fetchEpisode(id, onProgress) {
+    let entry;
+    let job = { parts: [], got: 0 };
+    for (let failed = 0; ;) {
+      const before = job.got;
+      try {
+        entry ??= await locate(id);
+        const key = `${entry.fileId}:${entry.at}`;
+        job = partial.get(key) ?? job;
+        partial.set(key, job);
+        await receive(entry, job, onProgress);
+        partial.delete(key);
+        break;
+      } catch (err) {
+        const passing = !(err instanceof SyncError) || err.code === 'offline' || err.status === 429 || err.status >= 500;
+        if (!passing) throw err;
+        failed = job.got > before ? 1 : failed + 1;
+        if (failed > TRIES) {
+          const share = entry?.size ? Math.floor((job.got / entry.size) * 100) : 0;
+          throw new SyncError('offline', share ? `เน็ตหลุดระหว่างโหลด ได้มาแล้ว ${share}% กดลองอีกครั้งเพื่อโหลดต่อจากเดิม` : 'ติดต่อ Google Drive ไม่ได้ เช็คอินเทอร์เน็ตแล้วลองใหม่');
+        }
+        onProgress({ got: job.got, size: entry?.size ?? 0, waiting: true });
+        await pause(Math.min(1000 * 2 ** (failed - 1), 15000));
+      }
+    }
+    const { files } = await unpack(new Blob(job.parts));
+    return { ...files[0], id };
+  }
+
+  // Everyone who asks for the same episode shares one download. Resolves to { file, saveError }: when this device is
+  // full the episode can still be read now, it only has to be downloaded again next time.
+  function download(id, onProgress) {
+    if (!hasToken()) return Promise.reject(navigator.onLine ? authError() : new SyncError('offline', 'ตอนนี้ยังไม่ได้โหลดลงเครื่อง ต้องต่อเน็ตก่อน'));
+    let shared = downloads.get(id);
+    if (!shared) {
+      const watchers = new Set();
+      const work = async () => {
+        const awake = navigator.wakeLock?.request('screen').catch(() => null); // a locked iPad cuts the connection
+        try {
+          const file = await fetchEpisode(id, progress => { for (const watch of watchers) watch(progress); });
+          const saveError = await run(['episodes', 'files'], 'readwrite', s => {
+            s('episodes').get(id).onsuccess = event => { if (event.target.result) s('files').put(file); };
+          }).then(() => null, err => err);
+          return { file, saveError };
+        } finally {
+          downloads.delete(id);
+          awake?.then(lock => lock?.release());
+        }
+      };
+      shared = { watchers, done: work() };
+      downloads.set(id, shared);
+    }
+    if (onProgress) shared.watchers.add(onProgress);
+    return shared.done;
   }
 
   // Episodes on this device that Drive does not have yet, or null when that is not known.
