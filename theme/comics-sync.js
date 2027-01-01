@@ -5,7 +5,7 @@
 // see the files it created itself and nothing else in the person's Drive.
 //
 // What is in Drive, in one visible folder. appProperties { kind, id, at } identify each file:
-//   library.json          kind=index    every series and episode, reading progress, and what was deleted
+//   library.json          kind=index    every series and episode, reading progress, what was deleted, and the Claude credit
 //   <name>.comicshelf     kind=episode  one episode in the backup format, so it can also be restored by hand
 //   <name>.jpg            kind=cover    one per series
 //
@@ -16,7 +16,7 @@
 window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, onChange, canLeave }) => {
   const SCOPE = 'https://www.googleapis.com/auth/drive.file';
   const API = 'https://www.googleapis.com/';
-  const KEYS = { account: 'comics:account', token: 'comics:token', login: 'comics:login', noSilent: 'comics:no-silent' };
+  const KEYS = { account: 'comics:account', token: 'comics:token', login: 'comics:login', noSilent: 'comics:no-silent', credit: 'comics:credit' };
   const redirectUri = location.origin + location.pathname.replace(/index\.html$/, '');
   const FRESH_FOR = 60000;
 
@@ -126,6 +126,7 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
     clearTimeout(timer);
     forgetToken();
     remote = null;
+    store.drop(KEYS.credit);
     store.drop(KEYS.account);
     setStatus('idle');
   }
@@ -270,6 +271,23 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
     }
   }
 
+  // ---------- Claude credit ----------
+  // How much credit Image Grabber last counted as left. Only the number ever comes here, never the API key. The newest
+  // report wins, and one without a number takes the line away. Each device keeps its own copy as well, because an older
+  // page that is still open somewhere writes the index without it.
+
+  const asCredit = report => {
+    const number = n => (Number.isFinite(n) ? n : null);
+    return Number.isFinite(report?.at) ? { left: number(report.left), at: report.at, next: number(report.next), monthly: number(report.monthly) } : null; // fixed key order, like toIndex
+  };
+
+  // Returns the newest report and keeps it on this device while someone is signed in.
+  function keepCredit(...reports) {
+    const [newest] = [store.get(KEYS.credit), ...reports].map(asCredit).filter(Boolean).sort((a, b) => b.at - a.at);
+    if (newest && account) store.set(KEYS.credit, newest);
+    return newest;
+  }
+
   // ---------- syncing ----------
 
   let remote = null; // newest Drive file per "kind:id", known after the first sync
@@ -289,10 +307,13 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
     const indexes = await Promise.all(indexFiles.map(async f => (await content(f.id)).json()));
     if (indexes.some(index => index.v !== 1)) throw new SyncError('version', 'ข้อมูลใน Drive มาจากเว็บเวอร์ชันใหม่กว่า รีเฟรชหน้านี้ก่อน');
     if (!account) throw authError(); // signed out meanwhile
+    const shown = store.get(KEYS.credit)?.at;
+    const credit = keepCredit(...indexes.map(index => index.credit));
     const { changed, series, episodes, deleted, index } = await mergeIntoLocal(indexes);
+    if (credit) index.credit = credit;
     lastMerge = Date.now();
     markMerged();
-    if (changed) onChange();
+    if (changed || credit?.at !== shown) onChange();
 
     const found = new Map();
     const stale = [];
@@ -529,7 +550,10 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
   }
 
   addEventListener('online', () => schedule(500));
-  addEventListener('storage', event => { if (event.key === KEYS.account) location.reload(); }); // signed in or out in another tab
+  addEventListener('storage', event => {
+    if (event.key === KEYS.account) location.reload(); // signed in or out in another tab
+    if (event.key === KEYS.credit) onChange();
+  });
   addEventListener('beforeunload', event => { if (status.state === 'uploading') event.preventDefault(); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) sync();
@@ -537,9 +561,10 @@ window.createComicSync = ({ clientId, folderName, run, pack, unpack, onStatus, o
   });
 
   return {
-    boot, signIn, signOut, sync, schedule, freshen, download, unsaved,
+    boot, signIn, signOut, sync, schedule, freshen, download, unsaved, keepCredit,
     get account() { return account; },
     get settled() { return settled; },
     get status() { return status; },
+    get credit() { return asCredit(store.get(KEYS.credit)); },
   };
 };

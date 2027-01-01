@@ -609,6 +609,15 @@
       };
       showNote('กำลังติดต่อแอป Image Grabber ถ้าเบราว์เซอร์ถาม ให้กดอนุญาต');
       const list = await (await get('list')).json();
+      if (list.credit) {
+        sync?.keepCredit(list.credit);
+        changed();
+      }
+      if (!list.files.length) { // nothing but the credit was sent
+        await get('done', { method: 'POST' });
+        leaveRoute();
+        return toast('อัปเดตยอดเครดิต Claude แล้ว');
+      }
       const items = [];
       for (const [i, { name, title }] of list.files.entries()) {
         showNote(`กำลังรับจากแอป ${i + 1}/${list.files.length}`);
@@ -736,7 +745,7 @@
         h('h1', { class: 'hero-title' }, 'ชั้นการ์ตูน'),
         h('p', { class: 'hero-tagline' }, 'ลากไฟล์ HTML มาวางตรงไหนก็ได้ แล้วเปิดอ่านได้เลย'),
         uploadButtons(),
-        sync ? syncLine() : h('p', { class: 'meta' }, 'ไฟล์เก็บอยู่ในเบราว์เซอร์นี้เท่านั้น ไม่ได้ส่งขึ้นเซิร์ฟเวอร์')),
+        sync ? [syncLine(), creditLine()] : h('p', { class: 'meta' }, 'ไฟล์เก็บอยู่ในเบราว์เซอร์นี้เท่านั้น ไม่ได้ส่งขึ้นเซิร์ฟเวอร์')),
       showResume && h('a', { class: 'continue-card', href: `#/r/${resume.id}` },
         h('span', { class: 'continue-kicker' }, 'อ่านต่อจากที่ค้างไว้'),
         h('span', { class: 'continue-title' }, group.series.title),
@@ -1258,6 +1267,18 @@
       error: [text, button('ลองอีกครั้ง', () => sync.sync())],
     }[state];
     return h('p', { class: `meta sync-line is-${state}`, 'data-sync': true, role: 'status' }, line);
+  }
+
+  // What Image Grabber last counted. Once the day of the next monthly credit has passed, that amount is the better guess.
+  function creditLine() {
+    const { left, at, next, monthly } = sync.credit ?? {};
+    if (left == null) return null;
+    const renewed = next && monthly && Date.now() >= next;
+    const day = new Date(renewed ? next : at).toLocaleString('th-TH', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    return h('p', { class: 'meta sync-line' },
+      h('span', {}, `เครดิต Claude เหลือราว $${(renewed ? monthly : left).toFixed(2)}`),
+      h('span', {}, `${renewed ? 'รอบใหม่' : 'ณ'} ${day}`),
+      h('a', { class: 'text-btn', href: 'https://platform.claude.com/spending/billing', target: '_blank', rel: 'noopener' }, 'ดูยอดจริง'));
   }
 
   async function loginView() {
