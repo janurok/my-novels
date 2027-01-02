@@ -73,6 +73,13 @@ body.is-dragging::after {
 .draft-list li { display: grid; gap: 4px; }
 .draft-list .meta, .draft-list .warn { padding-inline: 14px; font-size: 0.85rem; }
 .warn { color: var(--accent); }
+.cover-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 22px 20px; margin: 18px 0 0; padding: 0; list-style: none; }
+.cover-list label { display: grid; gap: 10px; cursor: pointer; }
+.cover-pair { display: grid; grid-template-columns: 2fr 14px 3fr; align-items: end; gap: 8px; }
+.cover-arrow { align-self: center; width: 8px; height: 8px; border: solid var(--muted); border-width: 2px 2px 0 0; transform: rotate(45deg); }
+.cover-pick { display: grid; grid-template-columns: auto 1fr; align-items: start; gap: 10px; font-size: 0.95rem; line-height: 1.5; overflow-wrap: anywhere; }
+.cover-pick .meta { display: block; font-size: 0.85rem; }
+.cdialog .cover-pick input { width: 20px; min-height: 20px; height: 20px; margin: 2px 0 0; padding: 0; accent-color: var(--accent); }
 .cdialog .actions { position: sticky; bottom: -24px; margin: 18px -24px -24px; padding: 14px 24px 20px; background: var(--surface); }
 .btn:disabled, .icon-btn:disabled { opacity: 0.35; cursor: default; }
 .toast.is-plain { padding: 12px 18px; }

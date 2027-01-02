@@ -408,6 +408,16 @@
     }
   }
 
+  // Whether a story has no cover of its own yet, only the first picture of the episode it was added with.
+  // That picture carries the time the episode was added. A cover chosen later, by hand or from Image Grabber, has a time of its own.
+  const isStandIn = (series, episodes) => !series.coverAt || series.coverAt === series.addedAt || episodes.some(ep => ep.addedAt === series.coverAt);
+  const sameBytes = async (a, b) => {
+    if (a.size !== b.size) return false;
+    const [x, y] = (await Promise.all([a.arrayBuffer(), b.arrayBuffer()])).map(buf => new Uint8Array(buf));
+    return x.every((byte, i) => byte === y[i]);
+  };
+  const setCover = (id, cover, at = Date.now()) => db.update('series', id, { cover, coverAt: at, coverHas: at });
+
   // ---------- adding comics ----------
 
   const fromInput = input => Array.from(input.files, file => ({ path: (file.webkitRelativePath || file.name).normalize('NFC'), file }));
@@ -528,7 +538,7 @@
           submit.disabled = true;
           try {
             const saved = await saveDrafts(rows.map(row => ({ ...row.draft, title: row.input.value.trim() || row.draft.title })), nameInput.value.trim(), (n, count) => { submit.textContent = `กำลังบันทึก ${n}/${count}`; });
-            offer.onsaved?.();
+            offer.onsaved?.(saved);
             dialog.close();
             if (location.hash === `#/s/${saved}`) route();
             else go(`#/s/${saved}`);
@@ -604,14 +614,28 @@
             ? 'เบราว์เซอร์ไม่ให้เว็บนี้รับไฟล์จากเครื่องนี้ กดไอคอนหน้า URL แล้วอนุญาตเรื่องเครือข่ายหรือแอปในเครื่อง จากนั้นกดส่งจากแอปใหม่'
             : 'รับไฟล์จากแอปไม่ได้ ใช้ Chrome บน Mac เครื่องเดียวกับแอป เปิดแอปทิ้งไว้ แล้วกดส่งใหม่'), { code: 'app' });
         });
-        if (!res.ok) throw Object.assign(new Error('แอปหยุดส่งแล้ว กดส่งจากแอปใหม่อีกครั้ง'), { code: 'app' });
+        if (!res.ok) throw Object.assign(new Error('แอปหยุดส่งแล้ว กดส่งจากแอปใหม่อีกครั้ง'), { code: 'app', status: res.status });
         return res;
       };
+      // The app looks the cover up on the sites it knows when it is asked for one. null: there is none to be found.
+      const coverFor = async title => {
+        try {
+          return await makeCover(await (await get(`cover/${encodeURIComponent(title)}`)).blob());
+        } catch (err) {
+          if (err.status === 404) return null;
+          throw err;
+        }
+      };
+      const done = () => get('done', { method: 'POST' }).catch(() => {});
       showNote('กำลังติดต่อแอป Image Grabber ถ้าเบราว์เซอร์ถาม ให้กดอนุญาต');
       const list = await (await get('list')).json();
       if (list.credit) {
         sync?.keepCredit(list.credit);
         changed();
+      }
+      if (list.covers === 'all') {
+        leaveRoute();
+        return await chooseCovers(coverFor, done);
       }
       if (!list.files.length) { // nothing but the credit was sent
         await get('done', { method: 'POST' });
@@ -625,12 +649,126 @@
         items.push({ path: String(name).replace(/[\\/]/g, ' '), title: String(title || ''), file: new File([blob], String(name), { type: 'text/html' }) });
       }
       leaveRoute();
-      await addComics(items, null, { series: String(list.series || ''), onsaved: () => { get('done', { method: 'POST' }).catch(() => {}); } });
+      const onsaved = async id => {
+        if (list.covers) await realCover(id, coverFor).catch(err => console.warn('no cover from the app', err)); // the episodes are in already, the cover may follow
+        done();
+      };
+      await addComics(items, null, { series: String(list.series || ''), onsaved });
     } catch (err) {
       leaveRoute();
       toast(explain(err));
     } finally {
       receiving = false;
+    }
+  }
+
+  // Puts the real cover in place of the first picture. A cover that was chosen before stays.
+  async function realCover(id, coverFor) {
+    const [series, episodes] = await Promise.all([db.get('series', id), db.episodesOf(id)]);
+    if (!series || !isStandIn(series, episodes)) return;
+    const cover = await coverFor(series.title);
+    const still = cover && await db.get('series', id);
+    if (!still || still.coverAt !== series.coverAt) return; // changed by hand in the meantime
+    await setCover(id, cover);
+    changed();
+    if (['#/', `#/s/${id}`].includes(location.hash || '#/') && !$('dialog[open]')) route();
+  }
+
+  // Shows the cover each story has next to the one the app found. Only what is ticked is replaced.
+  async function chooseCovers(coverFor, done) {
+    const all = (await db.all('series')).sort(byTitle);
+    if (!all.length) return toast('ยังไม่มีการ์ตูนบนชั้น');
+    importing = true;
+    const own = [];
+    const picture = blob => {
+      const url = URL.createObjectURL(blob);
+      own.push(url);
+      return h('img', { class: 'cover', src: url, alt: '', width: 480, height: 720 });
+    };
+    const status = h('p', { class: 'meta', 'aria-live': 'polite' }, `กำลังหาปกจริง 0 จาก ${all.length} เรื่อง`);
+    const grid = h('ul', { class: 'cover-list' });
+    const submit = h('button', { class: 'btn btn-primary', type: 'submit', disabled: true }, 'ใช้ปกที่เลือก');
+    const ticked = () => rows.filter(row => row.cover && row.box.checked);
+    const rows = [];
+    let looking = true;
+    const count = () => {
+      const n = ticked().length;
+      submit.textContent = n ? `ใช้ปกที่เลือก ${n} เรื่อง` : 'ใช้ปกที่เลือก';
+      submit.disabled = looking || !n;
+    };
+    const dialog = h('dialog', { class: 'cdialog', 'aria-label': 'อัปเดตปก' },
+      h('h2', {}, 'อัปเดตปก'), status,
+      h('form', {
+        onsubmit: async event => {
+          event.preventDefault();
+          submit.disabled = true;
+          try {
+            const chosen = ticked();
+            for (const row of chosen) await setCover(row.series.id, row.cover);
+            changed();
+            done();
+            dialog.close();
+            toast(`เปลี่ยนปกแล้ว ${chosen.length} เรื่อง`);
+            route();
+          } catch (err) {
+            count();
+            toast(explain(err));
+          }
+        },
+      }, grid, h('div', { class: 'actions' }, submit, h('button', { class: 'btn btn-quiet', type: 'button', onclick: () => dialog.close() }, 'ยกเลิก'))));
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      own.forEach(url => URL.revokeObjectURL(url));
+      importing = false;
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+
+    try {
+      const queue = [...all];
+      const missed = [];
+      let seen = 0;
+      let already = 0;
+      const worker = async () => {
+        for (let series = queue.shift(); series && dialog.open; series = queue.shift()) {
+          const cover = await coverFor(series.title);
+          if (!dialog.open) return;
+          status.textContent = `กำลังหาปกจริง ${++seen} จาก ${all.length} เรื่อง`;
+          if (!cover) {
+            missed.push(series);
+            continue;
+          }
+          if (series.cover && await sameBytes(series.cover, cover)) {
+            already++;
+            continue;
+          }
+          const standIn = isStandIn(series, await db.episodesOf(series.id));
+          const box = h('input', { type: 'checkbox', checked: standIn, onchange: count });
+          const row = { series, cover, box, el: h('li', {}, h('label', {},
+            h('span', { class: 'cover-pair' },
+              h('span', { class: 'book' }, series.cover ? picture(series.cover) : coverOf(series)),
+              h('span', { class: 'cover-arrow', 'aria-hidden': 'true' }),
+              h('span', { class: 'book' }, picture(cover))),
+            h('span', { class: 'cover-pick' }, box, h('span', {}, series.title, !standIn && h('span', { class: 'meta' }, 'เคยเปลี่ยนปกแล้ว'))))) };
+          rows.push(row);
+          rows.sort((a, b) => byTitle(a.series, b.series));
+          grid.insertBefore(row.el, rows[rows.indexOf(row) + 1]?.el ?? null);
+          count();
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+      if (!dialog.open) return;
+      looking = false;
+      count();
+      status.textContent = [
+        rows.length > 0 && 'ซ้ายคือปกตอนนี้ ขวาคือปกจริงที่หาเจอ ติ๊กเรื่องที่จะเปลี่ยน',
+        already > 0 && `ใช้ปกจริงอยู่แล้ว ${already} เรื่อง`,
+        !rows.length && !already && 'หาปกจริงไม่เจอเลย',
+      ].filter(Boolean).join(' · ');
+      if (missed.length && rows.length + already) status.after(h('p', { class: 'warn' }, `หาปกไม่เจอ ${missed.length} เรื่อง: ${missed.sort(byTitle).map(s => s.title).join(', ')}`));
+    } catch (err) {
+      dialog.close();
+      throw err;
     }
   }
 
@@ -806,8 +944,7 @@
       onpick: async ([item]) => {
         const cover = item && await makeCover(item.file);
         if (!cover) return toast('เปิดรูปนี้ไม่ได้');
-        const now = Date.now();
-        await db.update('series', id, { cover, coverAt: now, coverHas: now });
+        await setCover(id, cover);
         changed();
         route();
       },
